@@ -7,64 +7,169 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <header class="bar">
-      <div class="brand"><span class="mark"></span>gazedot</div>
+    <header class="top">
+      <div class="brand">
+        <span class="pulse" id="pulse" aria-hidden="true"></span>
+        <span class="wordmark">gazedot</span>
+      </div>
       <div class="chips" id="chips"></div>
       <div class="actions">
-        <button id="btn-dot" type="button">Ponto</button>
-        <button id="btn-pause" type="button">Pausar</button>
-        <button id="btn-calibrate" type="button" class="primary">Calibrar</button>
+        <button id="btn-pause" type="button" class="btn">Pausar</button>
+        <button id="btn-calibrate" type="button" class="btn primary">Calibrar</button>
       </div>
     </header>
 
+    <nav class="tabs" role="tablist" aria-label="Seções">
+      <button role="tab" type="button" data-tab="live" aria-selected="true">Ao vivo</button>
+      <button role="tab" type="button" data-tab="today" aria-selected="false">Hoje</button>
+      <button role="tab" type="button" data-tab="calibration" aria-selected="false">Calibração</button>
+      <button role="tab" type="button" data-tab="settings" aria-selected="false">Configurações</button>
+    </nav>
+
     <div class="notice" id="notice" hidden></div>
 
-    <main class="grid">
-      <section class="card preview">
-        <div class="card-head">
-          <h2>Câmera</h2>
-          <label class="toggle"><input type="checkbox" id="preview-on" checked /> prévia ao vivo</label>
-        </div>
-        <div class="canvas-wrap">
-          <canvas id="preview" width="320" height="240"></canvas>
-          <div class="placeholder" id="preview-empty">Sem imagem</div>
-        </div>
-        <dl class="facts" id="camera-facts"></dl>
+    <main>
+      <section class="panel live" data-panel="live">
+        <article class="card">
+          <div class="card-head">
+            <span class="kicker">Câmera</span>
+            <label class="inline-switch">
+              <span>Prévia</span>
+              <input type="checkbox" class="switch" id="preview-on" checked />
+            </label>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="preview" width="320" height="240"></canvas>
+            <div class="placeholder" id="preview-empty" hidden></div>
+          </div>
+          <dl class="facts" id="camera-facts"></dl>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="kicker">Olhando agora</span></div>
+          <div class="now" id="now"></div>
+          <canvas id="map"></canvas>
+          <dl class="facts" id="live-facts"></dl>
+        </article>
       </section>
 
-      <section class="card live">
-        <div class="card-head"><h2>Agora</h2></div>
-        <div class="now-window" id="now-window"></div>
-        <canvas id="map" width="560" height="200"></canvas>
-        <dl class="facts" id="live-facts"></dl>
-      </section>
-
-      <section class="card calib">
-        <div class="card-head"><h2>Calibração</h2></div>
-        <div id="calib-body"></div>
-      </section>
-
-      <section class="card today">
-        <div class="card-head">
-          <h2>Hoje</h2>
-          <span class="muted" id="today-day"></span>
-        </div>
-        <div class="stack" id="today-stack"></div>
-        <div class="legend" id="today-legend"></div>
+      <section class="panel" data-panel="today" hidden>
+        <article class="card">
+          <div class="card-head">
+            <span class="kicker">Hoje</span>
+            <span class="muted mono" id="today-day"></span>
+          </div>
+          <div class="stack" id="today-stack"></div>
+          <div class="legend" id="today-legend"></div>
+        </article>
         <div class="columns">
-          <div>
-            <h3>Apps</h3>
+          <article class="card">
+            <div class="card-head"><span class="kicker">Apps</span></div>
             <ol class="usage" id="today-apps"></ol>
-          </div>
-          <div>
-            <h3>Janelas</h3>
+          </article>
+          <article class="card">
+            <div class="card-head"><span class="kicker">Janelas</span></div>
             <ol class="usage" id="today-windows"></ol>
-          </div>
+          </article>
         </div>
+      </section>
+
+      <section class="panel" data-panel="calibration" hidden>
+        <article class="card">
+          <div class="card-head"><span class="kicker">Calibração</span></div>
+          <div id="calib-body"></div>
+        </article>
+      </section>
+
+      <section class="panel settings" data-panel="settings" hidden>
+        <article class="card">
+          <div class="card-head"><span class="kicker">Lente</span></div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Mostrar lente</span>
+              <span class="row-hint" id="hint-toggle"></span>
+            </span>
+            <input type="checkbox" class="switch" id="set-visible" />
+          </label>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Aparecer em compartilhamento de tela e prints</span>
+              <span class="row-hint" id="hint-capture"></span>
+            </span>
+            <input type="checkbox" class="switch" id="set-capture" />
+          </label>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Opacidade</span>
+              <span class="row-hint">Quanto a lente se destaca sobre a tela.</span>
+            </span>
+            <span class="range">
+              <input type="range" id="set-opacity" min="5" max="100" step="5" />
+              <output class="mono" id="out-opacity"></output>
+            </span>
+          </label>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Mostrar ao iniciar</span>
+              <span class="row-hint">A lente já aparece quando o gazedot abre.</span>
+            </span>
+            <input type="checkbox" class="switch" id="set-start" />
+          </label>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="kicker">Rastreamento</span></div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Monitores</span>
+              <span class="row-hint">Um monitor só costuma dar mais precisão. Cada escolha guarda a própria calibração.</span>
+            </span>
+            <div class="segmented" id="set-monitor" role="radiogroup" aria-label="Monitores rastreados"></div>
+          </div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Pausar rastreamento</span>
+              <span class="row-hint">Câmera desligada e nada registrado até retomar.</span>
+            </span>
+            <input type="checkbox" class="switch" id="set-paused" />
+          </label>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Considerar ausente após</span>
+              <span class="row-hint">Tempo sem rosto visível nem uso de teclado ou mouse.</span>
+            </span>
+            <span class="range">
+              <input type="range" id="set-away" min="2" max="60" step="1" />
+              <output class="mono" id="out-away"></output>
+            </span>
+          </label>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="kicker">Atalhos</span></div>
+          <div class="keys" id="keys"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head"><span class="kicker">Câmera e dados</span></div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Câmera</span>
+              <span class="row-hint mono" id="camera-name"></span>
+            </span>
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Dados locais</span>
+              <span class="row-hint">Histórico de uso e calibrações. Nada sai deste computador.</span>
+            </span>
+            <button type="button" class="btn" id="btn-folder">Abrir pasta</button>
+          </div>
+          <p class="save-error" id="save-error" hidden></p>
+        </article>
       </section>
     </main>
 
-    <footer class="keys" id="keys"></footer>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

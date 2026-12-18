@@ -585,7 +585,7 @@ impl Drop for App {
 
 fn hotkey_label(a: HotkeyAction) -> &'static str {
     match a {
-        HotkeyAction::User(UserAction::ToggleDot) => "Mostrar/ocultar ponto",
+        HotkeyAction::User(UserAction::ToggleDot) => "Mostrar/ocultar lente",
         HotkeyAction::User(UserAction::Calibrate) => "Calibrar",
         HotkeyAction::User(UserAction::TogglePause) => "Pausar/retomar",
         HotkeyAction::User(UserAction::CancelCalibration) => "Cancelar calibração",

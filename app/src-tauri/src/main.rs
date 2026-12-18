@@ -163,7 +163,7 @@ fn init_logging(paths: &Paths) {
 
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Abrir painel", true, None::<&str>)?;
-    let dot = MenuItem::with_id(app, "toggle_dot", "Mostrar/ocultar ponto", true, None::<&str>)?;
+    let dot = MenuItem::with_id(app, "toggle_dot", "Mostrar/ocultar lente", true, None::<&str>)?;
     let calibrate = MenuItem::with_id(app, "calibrate", "Calibrar", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "toggle_pause", "Pausar/retomar", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
