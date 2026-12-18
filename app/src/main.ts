@@ -161,7 +161,7 @@ function renderCalibration(s: Status) {
     if (radii.length) rows.push(`<p>${radii.join(" · ")}</p>`);
   } else {
     rows.push(
-      `<p>18 alvos aparecem em sequência nos dois monitores (cerca de 30 s). A calibração também corrige a posição da câmera, então ela não precisa estar centralizada.</p>`,
+      `<p>Alvos aparecem em sequência em cada monitor (cerca de 40 s). Olhe para o centro de cada um como faria normalmente, virando a cabeça quando precisar. A calibração também corrige a posição da câmera, então ela não precisa estar centralizada.</p>`,
     );
   }
   if (s.last_fit) rows.push(`<p>Última tentativa: ${s.last_fit}</p>`);

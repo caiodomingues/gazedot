@@ -196,17 +196,17 @@ impl ScreenLayout {
 
     /// 3x3 grid per monitor at 10/50/90 % of each axis, monitor by monitor,
     /// snake order within a monitor so consecutive targets are adjacent.
-    pub fn calibration_targets(&self) -> Vec<DesktopPoint> {
+    pub fn calibration_targets(&self) -> Vec<(MonitorId, DesktopPoint)> {
         let mut out = Vec::new();
-        for m in &self.monitors {
+        for (i, m) in self.monitors.iter().enumerate() {
             for (row, fy) in [0.1f32, 0.5, 0.9].into_iter().enumerate() {
-                let cols = [0.1f32, 0.5, 0.9];
+                let cols = [0.1f32, 0.37, 0.63, 0.9];
                 let order: Vec<f32> = if row % 2 == 0 { cols.to_vec() } else { cols.iter().rev().copied().collect() };
                 for fx in order {
-                    out.push(DesktopPoint {
-                        x: m.info.left + (fx * m.info.width as f32) as i32,
-                        y: m.info.top + (fy * m.info.height as f32) as i32,
-                    });
+                    out.push((
+                        Self::id(i),
+                        DesktopPoint { x: m.info.left + (fx * m.info.width as f32) as i32, y: m.info.top + (fy * m.info.height as f32) as i32 },
+                    ));
                 }
             }
         }

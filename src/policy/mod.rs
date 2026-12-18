@@ -615,7 +615,7 @@ mod tests {
             }
         }
         assert!(saved, "calibration did not save (ended at {ms} ms, last fit {:?})", core.status().last_fit);
-        assert!(ms < 40_000, "18 targets should take about 30 s, took {ms} ms");
+        assert!(ms < 50_000, "24 targets should take about 40 s, took {ms} ms");
         let status = core.status();
         assert!(status.calibrated && status.quality.unwrap().median_error_deg < 2.0, "{status:?}");
     }

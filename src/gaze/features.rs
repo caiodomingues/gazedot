@@ -5,10 +5,10 @@
 use super::observation::{EyeObservation, FaceObservation};
 
 /// Feature count, including the bias term. Eye-only on purpose: head pose is
-/// not a regression input. Calibration barely excites head rotation (the user
-/// holds still), so ridge would shrink head weights to ~0 and rotation would go
-/// uncorrected; instead the model predicts eye-in-head angles and composes them
-/// with the measured head rotation geometrically.
+/// not a regression input. Head rotation during calibration is whatever the
+/// user needs to reach each target, so it is confounded with target position
+/// and ridge cannot separate the two; instead the model predicts eye-in-head
+/// angles and composes them with the measured head rotation geometrically.
 /// Changing this function is free for users: calibrations persist raw
 /// observations and are refit at load.
 pub(super) const N: usize = 7;

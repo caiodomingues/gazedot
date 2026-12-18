@@ -383,9 +383,13 @@ impl App {
                     self.notice = Some(text);
                 }
                 Effect::RecordCalibration(set) => {
-                    let written = serde_json::to_vec(set).map_err(anyhow::Error::from).and_then(|b| Ok(std::fs::write(&self.calibration_dump, b)?));
+                    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                    let path = self.calibration_dump.join(format!("{unix_ms}.json"));
+                    let written = std::fs::create_dir_all(&self.calibration_dump)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|()| Ok(std::fs::write(&path, serde_json::to_vec(set)?)?));
                     if let Err(e) = written {
-                        tracing::warn!("writing {}: {e:#}", self.calibration_dump.display());
+                        tracing::warn!("writing {}: {e:#}", path.display());
                     }
                 }
                 Effect::Quit => self.quit = true,
@@ -603,6 +607,10 @@ fn hotkey_label(a: HotkeyAction) -> &'static str {
 fn notice_text(n: &Notice) -> String {
     match n {
         Notice::NeedsCalibration => "Sem calibração para estes monitores e esta câmera: calibre para ver o ponto do olhar.".into(),
+        Notice::CalibrationSaved(q) if q.median_error_deg > crate::gaze::LOW_ACCURACY_DEG => format!(
+            "Calibração salva com baixa precisão: erro mediano {:.1}°, p90 {:.1}°. Janelas pequenas podem ser atribuídas errado; recalibrar com a cabeça se movendo naturalmente pode melhorar.",
+            q.median_error_deg, q.p90_error_deg
+        ),
         Notice::CalibrationSaved(q) => format!("Calibração salva: erro mediano {:.1}°, p90 {:.1}°.", q.median_error_deg, q.p90_error_deg),
         Notice::CalibrationFailed(e) => format!("Calibração falhou: {e}"),
         Notice::CameraUnavailable => "Câmera indisponível (em uso por outro app ou desconectada).".into(),

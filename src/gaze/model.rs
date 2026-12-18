@@ -92,7 +92,12 @@ pub struct GazeModel {
 const SLACK_PX: i32 = 80;
 const MIN_SAMPLES_PER_TARGET: usize = 6;
 const MIN_TARGETS: usize = 6;
-const MAX_MEDIAN_ERROR_DEG: f32 = 6.0;
+/// Above this the fit is garbage (wrong person, face lost, targets ignored).
+/// Below it a poor fit is still kept: its per-monitor radius widens the
+/// window vote, and coarse attribution beats none.
+const MAX_MEDIAN_ERROR_DEG: f32 = 12.0;
+/// Fits worse than this are kept but flagged to the user.
+pub const LOW_ACCURACY_DEG: f32 = 6.0;
 const LAMBDAS: [f64; 4] = [1e-3, 1e-2, 1e-1, 1.0];
 /// Pull of the residual affine toward identity, per sample.
 const AFFINE_PRIOR: f64 = 0.05;
@@ -396,7 +401,7 @@ pub(crate) mod tests {
 
     pub(crate) fn calibration(layout: &ScreenLayout, eye: [f32; 3]) -> CalibrationSet {
         let mut samples = Vec::new();
-        for (ti, target) in layout.calibration_targets().into_iter().enumerate() {
+        for (ti, (_, target)) in layout.calibration_targets().into_iter().enumerate() {
             for k in 0..20 {
                 samples.push(CalibrationSample { face: synthetic_face(layout, eye, target, 0.6, (ti * 100 + k) as u32), target });
             }

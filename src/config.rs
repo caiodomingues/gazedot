@@ -18,7 +18,7 @@ pub struct Paths {
     pub config_file: PathBuf,
     pub database: PathBuf,
     pub log_file: PathBuf,
-    /// Raw samples of the last calibration run, accepted or not.
+    /// Raw samples of every calibration run, accepted or not, one file per run.
     pub calibration_dump: PathBuf,
 }
 
@@ -32,7 +32,7 @@ impl Paths {
             config_file: roaming.join("config.toml"),
             database: local.join("usage.sqlite3"),
             log_file: local.join("gazedot.log"),
-            calibration_dump: local.join("last-calibration.json"),
+            calibration_dump: local.join("calibrations"),
         })
     }
 }

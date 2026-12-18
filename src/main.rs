@@ -12,8 +12,9 @@ enum Command {
     /// Run vision on one raw 640x480 YUY2 file and print what it found;
     /// `--out` writes a PPM with the landmarks drawn.
     VisionCheck { input: PathBuf, out: Option<PathBuf> },
-    /// Re-evaluate the last calibration run (or FILE) against model variants.
-    CalibEval { input: Option<PathBuf> },
+    /// Fit a calibration run (the newest, or FILE) and report its errors;
+    /// with `--against`, also score that fit on another run.
+    CalibEval { input: Option<PathBuf>, against: Option<PathBuf> },
 }
 
 fn parse_args() -> anyhow::Result<Command> {
@@ -53,8 +54,12 @@ fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
             let input = args.get(1).filter(|a| !a.starts_with("--")).ok_or_else(|| anyhow::anyhow!("vision-check needs a .yuy2 file"))?;
             Ok(Command::VisionCheck { input: input.into(), out: value("--out")?.map(PathBuf::from) })
         }
-        Some("calib-eval") => Ok(Command::CalibEval { input: args.get(1).map(PathBuf::from) }),
-        _ => anyhow::bail!("usage: gazedot-cli report [--day YYYY-MM-DD] [--top N] | bench [--seconds N] | vision-check FILE.yuy2 [--out FILE.ppm] | calib-eval [FILE.json]"),
+        Some("calib-eval") => {
+            let against = args.iter().position(|a| a == "--against").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+            let input = args.get(1).filter(|a| *a != "--against").map(PathBuf::from);
+            Ok(Command::CalibEval { input, against })
+        }
+        _ => anyhow::bail!("usage: gazedot-cli report [--day YYYY-MM-DD] [--top N] | bench [--seconds N] | vision-check FILE.yuy2 [--out FILE.ppm] | calib-eval [FILE.json] [--against FILE.json]"),
     }
 }
 
@@ -70,11 +75,21 @@ fn main() -> anyhow::Result<()> {
         Command::Bench { seconds } => {
             shell::bench(&cfg, seconds)
         }
-        Command::CalibEval { input } => {
-            let path = input.unwrap_or_else(|| paths.calibration_dump.clone());
-            let set: gazedot::gaze::CalibrationSet = serde_json::from_slice(&std::fs::read(&path)?)?;
+        Command::CalibEval { input, against } => {
+            let path = match input {
+                Some(p) => p,
+                None => std::fs::read_dir(&paths.calibration_dump)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    .max()
+                    .ok_or_else(|| anyhow::anyhow!("no calibration runs in {}", paths.calibration_dump.display()))?,
+            };
+            let read = |p: &std::path::Path| -> anyhow::Result<gazedot::gaze::CalibrationSet> { Ok(serde_json::from_slice(&std::fs::read(p)?)?) };
+            let set = read(&path)?;
+            let other = against.as_deref().map(read).transpose()?;
             let layout = shell::screen_layout(cfg.camera_mount.clone());
-            print!("{}", gazedot::gaze::diagnose_calibration(&set, &layout));
+            println!("{}", path.display());
+            print!("{}", gazedot::gaze::diagnose_calibration(&set, other.as_ref(), &layout));
             Ok(())
         }
         Command::VisionCheck { input, out } => {
