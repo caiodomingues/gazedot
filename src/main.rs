@@ -33,6 +33,9 @@ enum Command {
     Report { day: Option<String>, top: usize },
     /// Measure capture cost per camera rate (and, once vision runs, per tier).
     Bench { seconds: u64 },
+    /// Run vision on one raw 640x480 YUY2 file and print what it found;
+    /// `--out` writes a PPM with the landmarks drawn.
+    VisionCheck { input: PathBuf, out: Option<PathBuf> },
 }
 
 fn parse_args() -> anyhow::Result<Command> {
@@ -68,6 +71,10 @@ fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
             known(&["--seconds"])?;
             Ok(Command::Bench { seconds: value("--seconds")?.map(str::parse).transpose()?.unwrap_or(10) })
         }
+        Some("vision-check") => {
+            let input = args.get(1).filter(|a| !a.starts_with("--")).ok_or_else(|| anyhow::anyhow!("vision-check needs a .yuy2 file"))?;
+            Ok(Command::VisionCheck { input: input.into(), out: value("--out")?.map(PathBuf::from) })
+        }
         _ => {
             for a in &args {
                 anyhow::ensure!(matches!(a.as_str(), "--calibrate" | "--stats"), "unknown argument {a}");
@@ -93,6 +100,10 @@ fn main() -> anyhow::Result<()> {
         Command::Bench { seconds } => {
             shell::attach_parent_console();
             shell::bench(&cfg, seconds)
+        }
+        Command::VisionCheck { input, out } => {
+            shell::attach_parent_console();
+            vision::check_file(&input, out.as_deref())
         }
         Command::Run { calibrate_now, stats } => {
             init_logging(&paths.log_file, stats);
