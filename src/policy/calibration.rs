@@ -22,18 +22,10 @@ pub(super) enum Progress {
     Finished(Vec<CalibrationSample>),
 }
 
-/// Serialized as `[index, total]`, the shape the dashboard reads.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(into = "(usize, usize)")]
 pub struct CalibrationPosition {
     pub index: usize,
     pub total: usize,
-}
-
-impl From<CalibrationPosition> for (usize, usize) {
-    fn from(p: CalibrationPosition) -> Self {
-        (p.index, p.total)
-    }
 }
 
 pub(super) struct CalibrationRun {

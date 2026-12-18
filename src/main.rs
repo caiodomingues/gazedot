@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<()> {
             let read = |p: &std::path::Path| -> anyhow::Result<gazedot::gaze::CalibrationSet> { Ok(serde_json::from_slice(&std::fs::read(p)?)?) };
             let set = read(&path)?;
             let other = against.as_deref().map(read).transpose()?;
-            let layout = shell::screen_layout(cfg.camera_mount.clone());
+            let layout = shell::screen_layout(cfg.camera_mount.clone(), |d| set.fingerprint.layout.contains(&d.device_path));
             println!("{}", path.display());
             print!("{}", gazedot::gaze::diagnose_calibration(&set, other.as_ref(), &layout));
             Ok(())

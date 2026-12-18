@@ -62,6 +62,7 @@ nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"   # calibration samples column; human-inspectable with the sqlite3 CLI
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 dirs = "7"
 sha2 = "0.11"   # fingerprint the landmark model file
 thiserror = "2"

@@ -376,6 +376,10 @@ impl Core {
         }
     }
 
+    pub fn set_away_after(&mut self, away_after: Duration) {
+        self.cfg.away_after = away_after;
+    }
+
     pub fn status(&self) -> CoreStatus {
         CoreStatus {
             paused: self.paused.any(),

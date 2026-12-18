@@ -14,7 +14,7 @@ use serde::Serialize;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, Settings};
 use crate::gaze::{CalibrationFingerprint, MonitorId, Observation, ScreenLayout};
 use crate::policy::{Activity, CalibrationPosition, Core, Effect, Event, GazeDot, Mono, Notice, PauseReason, SessionId, UserAction};
 
@@ -38,6 +38,7 @@ pub(crate) enum ShellMsg {
 pub enum UiCommand {
     User(UserAction),
     Dashboard { open: bool, preview: bool },
+    Apply(Settings),
 }
 
 /// Called on the engine thread; implementations must not block.
@@ -80,6 +81,8 @@ pub struct EngineStatus {
     pub rss_mb: f32,
     pub notice: Option<String>,
     pub hotkeys: Vec<(String, String)>,
+    pub settings: Option<Settings>,
+    pub lens_excluded_from_capture: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -97,8 +100,10 @@ pub struct WindowInfo {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MonitorInfo {
-    pub id: u8,
+    /// n of `\\.\DISPLAYn`, as `tracking.monitor` and `camera.above_display` name it.
+    pub number: u32,
     pub rect: [i32; 4],
+    pub tracked: bool,
     pub radius_px: Option<u16>,
 }
 
@@ -160,8 +165,12 @@ pub fn signal_running_instance() -> bool {
     }
 }
 
-pub fn screen_layout(mount: crate::gaze::CameraMount) -> ScreenLayout {
-    ScreenLayout::new(system::displays(), mount)
+pub fn screen_layout(mount: crate::gaze::CameraMount, keep: impl Fn(&crate::gaze::DisplayInfo) -> bool) -> ScreenLayout {
+    ScreenLayout::new(system::displays(), mount).restricted_to(keep)
+}
+
+fn display_number(device_name: &str) -> Option<u32> {
+    device_name.to_ascii_uppercase().strip_prefix(r"\\.\DISPLAY")?.parse().ok()
 }
 
 thread_local! {
@@ -239,7 +248,8 @@ struct App {
     store: crate::store::Store,
     session: SessionId,
     camera_mount: crate::gaze::CameraMount,
-    rects: Vec<(MonitorId, [i32; 4])>,
+    settings: Settings,
+    monitors: Vec<(Option<MonitorId>, MonitorInfo)>,
     rx: Receiver<UiCommand>,
     shared: Arc<Shared>,
     sink: Arc<dyn UiSink>,
@@ -276,6 +286,7 @@ impl App {
         let session = store.begin_session(now.wall, env!("CARGO_PKG_VERSION"))?;
         let control = control::ControlWindow::create()?;
         control.register_notifications();
+        let settings = cfg.settings();
         let overlay = overlay::Overlay::create(cfg.overlay.clone())?;
         let (hotkeys, failed) = hotkeys::Hotkeys::register(control.hwnd(), cfg.hotkeys.clone());
         let hotkey_labels = cfg.hotkeys.chords.iter().map(|(a, c)| (hotkey_label(*a).to_owned(), c.to_string())).collect();
@@ -301,7 +312,8 @@ impl App {
             store,
             session,
             camera_mount: cfg.camera_mount,
-            rects: Vec::new(),
+            settings,
+            monitors: Vec::new(),
             rx,
             shared,
             sink,
@@ -403,7 +415,19 @@ impl App {
                     }
                     self.feed(Event::Dashboard { open, preview });
                 }
+                UiCommand::Apply(s) => self.apply(s),
             }
+        }
+    }
+
+    fn apply(&mut self, s: Settings) {
+        self.overlay.set_style(s.opacity, s.show_in_capture);
+        self.core.set_away_after(Duration::from_secs(u64::from(s.away_after_s)));
+        let retarget = s.tracked_display != self.settings.tracked_display;
+        self.settings = s;
+        if retarget {
+            let e = self.environment_event();
+            self.feed(e);
         }
     }
 
@@ -488,9 +512,9 @@ impl App {
                 Err(e) => format!("failed: {e}"),
             }),
             monitors: self
-                .rects
+                .monitors
                 .iter()
-                .map(|(id, rect)| MonitorInfo { id: id.0, rect: *rect, radius_px: radii.iter().find(|r| r.0 == *id).map(|r| r.1) })
+                .map(|(id, m)| MonitorInfo { radius_px: id.and_then(|id| radii.iter().find(|r| r.0 == id).map(|r| r.1)), ..m.clone() })
                 .collect(),
             face: self.face.is_some(),
             eye_distance_mm: self.face,
@@ -504,6 +528,8 @@ impl App {
                 (n, h) => n.clone().or_else(|| h.clone()),
             },
             hotkeys: self.hotkey_labels.clone(),
+            settings: Some(self.settings),
+            lens_excluded_from_capture: self.overlay.excluded_from_capture(),
         };
         *self.shared.status.lock().expect("status lock") = status;
         self.last_publish = Instant::now();
@@ -517,8 +543,23 @@ impl App {
     }
 
     fn environment_event(&mut self) -> Event {
-        let layout = ScreenLayout::new(system::displays(), self.camera_mount.clone());
-        self.rects = layout.rects();
+        let displays = system::displays();
+        let tracked = self.settings.tracked_display;
+        let layout = ScreenLayout::new(displays.clone(), self.camera_mount.clone())
+            .restricted_to(|d| tracked.is_none_or(|n| display_number(&d.device_name) == Some(n)));
+        self.monitors = displays
+            .iter()
+            .map(|d| {
+                let id = layout.displays().find(|(_, l)| l.device_path == d.device_path).map(|(id, _)| id);
+                let info = MonitorInfo {
+                    number: display_number(&d.device_name).unwrap_or(0),
+                    rect: [d.left, d.top, d.width, d.height],
+                    tracked: id.is_some(),
+                    radius_px: None,
+                };
+                (id, info)
+            })
+            .collect();
         let spec = crate::vision::CAPTURE;
         let fingerprint = CalibrationFingerprint {
             layout: layout.fingerprint(),

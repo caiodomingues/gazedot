@@ -91,6 +91,19 @@ impl ScreenLayout {
         ScreenLayout { monitors, mount, camera_mm }
     }
 
+    /// Keeps only the displays `keep` accepts, after the camera anchor is placed;
+    /// unchanged when it accepts none.
+    pub fn restricted_to(mut self, keep: impl Fn(&DisplayInfo) -> bool) -> Self {
+        if self.monitors.iter().any(|m| keep(&m.info)) {
+            self.monitors.retain(|m| keep(&m.info));
+        }
+        self
+    }
+
+    pub fn displays(&self) -> impl Iterator<Item = (MonitorId, &DisplayInfo)> {
+        self.monitors.iter().enumerate().map(|(i, m)| (Self::id(i), &m.info))
+    }
+
     fn id(i: usize) -> MonitorId {
         MonitorId(i as u8)
     }
@@ -232,6 +245,17 @@ pub(crate) mod tests {
             vec![d(1, 0), d(2, 1920)],
             CameraMount { above_display: "\\\\.\\DISPLAY1".into(), offset_x_mm: 0.0, offset_y_mm: 10.0 },
         )
+    }
+
+    #[test]
+    fn restricting_keeps_the_camera_anchor() {
+        let p = DesktopPoint { x: 2500, y: 400 };
+        let full = two_monitors().to_mm(p).unwrap().1;
+        let only2 = two_monitors().restricted_to(|d| d.device_path == "mon2");
+        assert_eq!(only2.monitor_ids().count(), 1);
+        assert_eq!(only2.to_mm(p).unwrap().1, full);
+        assert!(only2.to_mm(DesktopPoint { x: 100, y: 100 }).is_none());
+        assert_eq!(two_monitors().restricted_to(|_| false).monitor_ids().count(), 2);
     }
 
     #[test]

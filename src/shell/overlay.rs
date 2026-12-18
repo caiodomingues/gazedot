@@ -14,6 +14,7 @@ use crate::policy::OverlayView;
 pub struct OverlayStyle {
     pub target_rgb: [u8; 3],
     pub dot_opacity: f32,
+    pub show_in_capture: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub(super) struct Overlay {
     tail: Option<([f32; 2], Instant)>,
     surface: Surface,
     last_topmost_assert: Instant,
+    restyled: bool,
 }
 
 struct Surface {
@@ -74,7 +76,6 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -92,20 +93,46 @@ impl Overlay {
             let mut bits = std::ptr::null_mut();
             let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old = SelectObject(dc, bitmap.into());
-            Ok(Overlay {
+            let mut overlay = Overlay {
                 hwnd,
-                style,
+                style: style.clone(),
                 shown: OverlayView::Hidden,
                 sprite: None,
                 tail: None,
                 surface: Surface { dc, bitmap, old, bits: bits.cast() },
                 last_topmost_assert: Instant::now(),
-            })
+                restyled: false,
+            };
+            overlay.set_style(style.dot_opacity, style.show_in_capture);
+            Ok(overlay)
         }
     }
 
+    pub fn set_style(&mut self, opacity: f32, show_in_capture: bool) {
+        self.style.dot_opacity = opacity;
+        self.style.show_in_capture = show_in_capture;
+        let affinity = if show_in_capture { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+        // SAFETY: own window.
+        unsafe {
+            if let Err(e) = SetWindowDisplayAffinity(self.hwnd, affinity) {
+                tracing::warn!("overlay capture affinity: {e}");
+            }
+        }
+        self.restyled = true;
+    }
+
+    pub fn excluded_from_capture(&self) -> bool {
+        let mut affinity = 0u32;
+        // SAFETY: own window; writes one u32.
+        unsafe {
+            let _ = GetWindowDisplayAffinity(self.hwnd, &mut affinity);
+        }
+        affinity == WDA_EXCLUDEFROMCAPTURE.0
+    }
+
     pub fn show(&mut self, view: &OverlayView) {
-        if *view == self.shown && self.tail_settled() {
+        let restyled = std::mem::take(&mut self.restyled);
+        if *view == self.shown && self.tail_settled() && !restyled {
             return;
         }
         if !matches!(view, OverlayView::Dot { .. }) {

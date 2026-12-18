@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use gazedot::config::{Config, Paths};
+use gazedot::config::{Config, Paths, Settings};
 use gazedot::policy::UserAction;
 use gazedot::shell::{self, EngineHandle, EngineStatus, UiCommand, UiSink};
 use gazedot::store::Store;
@@ -16,6 +16,7 @@ const DASHBOARD: &str = "dashboard";
 struct AppState {
     engine: Mutex<Option<EngineHandle>>,
     database: std::path::PathBuf,
+    config_file: std::path::PathBuf,
     exit_allowed: std::sync::atomic::AtomicBool,
 }
 
@@ -102,6 +103,21 @@ fn action(name: &str, state: tauri::State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn dashboard(open: bool, preview: bool, state: tauri::State<'_, AppState>) {
     state.send(UiCommand::Dashboard { open, preview });
+}
+
+#[tauri::command]
+fn apply_settings(settings: Settings, persist: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if persist {
+        gazedot::config::save_settings(&state.config_file, &settings).map_err(|e| format!("{e:#}"))?;
+    }
+    state.send(UiCommand::Apply(settings));
+    Ok(())
+}
+
+#[tauri::command]
+fn open_data_folder(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let dir = state.database.parent().ok_or("no data folder")?;
+    std::process::Command::new("explorer").arg(dir).spawn().map(drop).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize)]
@@ -191,8 +207,13 @@ fn main() {
     let cfg = Config::load_or_default(&paths.config_file);
 
     let app = tauri::Builder::default()
-        .manage(AppState { engine: Mutex::new(None), database: paths.database.clone(), exit_allowed: false.into() })
-        .invoke_handler(tauri::generate_handler![status, preview, action, dashboard, day_summary])
+        .manage(AppState {
+            engine: Mutex::new(None),
+            database: paths.database.clone(),
+            config_file: paths.config_file.clone(),
+            exit_allowed: false.into(),
+        })
+        .invoke_handler(tauri::generate_handler![status, preview, action, dashboard, day_summary, apply_settings, open_data_folder])
         .setup(move |app| {
             let handle = app.handle().clone();
             tray(&handle)?;
