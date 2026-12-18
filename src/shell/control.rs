@@ -24,7 +24,12 @@ pub(super) enum Urgent {
     EndSession,
 }
 
-type UrgentHandler = Box<dyn FnMut(&Urgent) -> bool>;
+pub(super) enum UrgentOutcome {
+    Handled,
+    Deferred,
+}
+
+type UrgentHandler = Box<dyn FnMut(&Urgent) -> UrgentOutcome>;
 
 thread_local! {
     static INBOX: RefCell<VecDeque<ShellMsg>> = const { RefCell::new(VecDeque::new()) };
@@ -103,7 +108,7 @@ pub(super) fn next_message() -> Option<ShellMsg> {
     INBOX.with(|q| q.borrow_mut().pop_front())
 }
 
-pub(super) fn set_urgent_handler(f: impl FnMut(&Urgent) -> bool + 'static) {
+pub(super) fn set_urgent_handler(f: impl FnMut(&Urgent) -> UrgentOutcome + 'static) {
     URGENT.with(|u| *u.borrow_mut() = Some(Box::new(f)));
 }
 
@@ -127,10 +132,10 @@ pub(super) fn pump(timeout_ms: u32) -> bool {
 
 // Windows delivers sent messages during any outgoing cross-process call, so this
 // can re-enter while the handler is running.
-fn urgent(u: Urgent) -> bool {
+fn urgent(u: Urgent) -> UrgentOutcome {
     URGENT.with(|h| match h.try_borrow_mut() {
-        Ok(mut h) => h.as_mut().is_some_and(|f| f(&u)),
-        Err(_) => false,
+        Ok(mut h) => h.as_mut().map_or(UrgentOutcome::Deferred, |f| f(&u)),
+        Err(_) => UrgentOutcome::Deferred,
     })
 }
 
@@ -145,24 +150,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_APP_UI => enqueue(ShellMsg::Ui),
         WM_APP_SHOW => enqueue(ShellMsg::ShowDashboard),
         WM_WTSSESSION_CHANGE => match wparam.0 {
-            WTS_SESSION_LOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, true)),
-            WTS_SESSION_UNLOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, false)),
+            WTS_SESSION_LOCK => enqueue(ShellMsg::Pause { reason: PauseReason::SessionLocked, active: true }),
+            WTS_SESSION_UNLOCK => enqueue(ShellMsg::Pause { reason: PauseReason::SessionLocked, active: false }),
             _ => {}
         },
         WM_POWERBROADCAST => {
             match wparam.0 as u32 {
                 PBT_APMSUSPEND => {
-                    if !urgent(Urgent::Suspend) {
-                        enqueue(ShellMsg::Pause(PauseReason::Suspended, true));
+                    if matches!(urgent(Urgent::Suspend), UrgentOutcome::Deferred) {
+                        enqueue(ShellMsg::Pause { reason: PauseReason::Suspended, active: true });
                     }
                 }
-                PBT_APMRESUMEAUTOMATIC => enqueue(ShellMsg::Pause(PauseReason::Suspended, false)),
+                PBT_APMRESUMEAUTOMATIC => enqueue(ShellMsg::Pause { reason: PauseReason::Suspended, active: false }),
                 PBT_POWERSETTINGCHANGE => {
                     // SAFETY: lparam points at a POWERBROADCAST_SETTING for this message.
                     let s = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
                     if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 4 {
                         let state = s.Data[0];
-                        enqueue(ShellMsg::Pause(PauseReason::DisplayOff, state == 0));
+                        enqueue(ShellMsg::Pause { reason: PauseReason::DisplayOff, active: state == 0 });
                     }
                 }
                 _ => {}
@@ -177,7 +182,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => {
-            if wparam.0 != 0 && !urgent(Urgent::EndSession) {
+            if wparam.0 != 0 && matches!(urgent(Urgent::EndSession), UrgentOutcome::Deferred) {
                 enqueue(ShellMsg::User(crate::policy::UserAction::Quit));
             }
             return LRESULT(0);

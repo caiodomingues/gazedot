@@ -112,12 +112,12 @@ struct Candidate {
     last_seen: Mono,
 }
 
-const MAX_GAP: Duration = Duration::from_secs(5);
+pub(super) const MAX_GAP: Duration = Duration::from_secs(5);
 
 pub(super) struct SpanLog {
     session: SessionId,
     last_end_wall: WallMs,
-    floor: Mono,
+    last_closed_end: Mono,
     next_seq: u32,
     open: Option<Open>,
     candidate: Option<Candidate>,
@@ -131,7 +131,7 @@ impl SpanLog {
         SpanLog {
             session,
             last_end_wall: WallMs(i64::MIN),
-            floor: Mono(0),
+            last_closed_end: Mono(0),
             next_seq: 0,
             open: None,
             candidate: None,
@@ -149,7 +149,7 @@ impl SpanLog {
                 self.candidate = None;
             }
         }
-        let began = began.max(self.floor).min(now.mono);
+        let began = began.max(self.last_closed_end).min(now.mono);
 
         let Some(open) = &mut self.open else {
             self.open_at(now, activity, began, out);
@@ -191,7 +191,7 @@ impl SpanLog {
         self.last_checkpoint.plus(every)
     }
 
-    pub fn close(&mut self, now: Now, out: &mut Vec<Effect>) {
+    pub fn flush_open_span(&mut self, now: Now, out: &mut Vec<Effect>) {
         self.emit(now.mono, out);
     }
 
@@ -209,7 +209,7 @@ impl SpanLog {
             let at = at.max(o.start);
             self.emit(at, out);
             self.last_end_wall = Self::wall(o, at);
-            self.floor = at;
+            self.last_closed_end = at;
             self.open = None;
         }
     }
@@ -275,7 +275,7 @@ mod tests {
         log.observe(now(1100), win("b"), Mono(1100), &mut out);
         log.observe(now(1400), win("a"), Mono(1400), &mut out);
         log.observe(now(3000), win("a"), Mono(3000), &mut out);
-        log.close(now(3000), &mut out);
+        log.flush_open_span(now(3000), &mut out);
         let t = table(&out);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].end.0 - t[0].start.0, 3000);
@@ -289,7 +289,7 @@ mod tests {
         log.observe(now(1000), win("a"), Mono(1000), &mut out);
         log.observe(now(1200), win("b"), Mono(1200), &mut out);
         log.observe(now(1900), win("b"), Mono(1900), &mut out);
-        log.close(now(2500), &mut out);
+        log.flush_open_span(now(2500), &mut out);
         let t = table(&out);
         assert_eq!(t.len(), 2);
         assert_eq!(t[0].end, t[1].start);
@@ -319,7 +319,7 @@ mod tests {
         log.observe(jumped, Activity::Away, Mono(4000), &mut out);
         let mut later = now(6000);
         later.wall = WallMs(1000);
-        log.close(later, &mut out);
+        log.flush_open_span(later, &mut out);
         for r in rows(&out) {
             assert!(r.end >= r.start, "{r:?}");
         }
@@ -352,8 +352,8 @@ mod tests {
             log.observe(now(ms), Activity::Present, Mono(ms), &mut out);
         }
         log.checkpoint_if_due(now(30_000), every, &mut out);
-        log.close(now(31_000), &mut out);
-        log.close(now(31_000), &mut out);
+        log.flush_open_span(now(31_000), &mut out);
+        log.flush_open_span(now(31_000), &mut out);
         let r = rows(&out);
         assert_eq!(r.len(), 4);
         assert!(r.iter().all(|x| x.seq == 0));

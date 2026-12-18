@@ -70,7 +70,7 @@ impl Config {
 
         let opacity = dot.opacity.unwrap_or(0.25);
         anyhow::ensure!((0.05..=1.0).contains(&opacity), "dot.opacity must be within 0.05..=1.0");
-        let overlay = OverlayStyle { dot_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
+        let overlay = OverlayStyle { target_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
 
         let fps = |v: Option<u32>, default: u32, key: &str| -> anyhow::Result<u32> {
             let f = v.unwrap_or(default);

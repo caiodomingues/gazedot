@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{Config, Paths};
 use crate::gaze::{CalibrationFingerprint, MonitorId, Observation, ScreenLayout};
-use crate::policy::{Activity, Core, Effect, Event, Mono, Notice, PauseReason, SessionId, UserAction};
+use crate::policy::{Activity, CalibrationPosition, Core, Effect, Event, GazeDot, Mono, Notice, PauseReason, SessionId, UserAction};
 
 pub use control::{CONTROL_CLASS, WM_APP_SHOW};
 pub use hotkeys::{Chord, HotkeyAction, HotkeyBindings};
@@ -29,7 +29,7 @@ pub(crate) enum ShellMsg {
     Ui,
     ShowDashboard,
     User(UserAction),
-    Pause(PauseReason, bool),
+    Pause { reason: PauseReason, active: bool },
     DisplaysChanged,
     CameraFailed,
 }
@@ -62,7 +62,7 @@ pub struct EngineStatus {
     pub paused: bool,
     pub dot_visible: bool,
     pub calibrated: bool,
-    pub calibrating: Option<(usize, usize)>,
+    pub calibrating: Option<CalibrationPosition>,
     pub phase: String,
     pub gaze: Option<GazePoint>,
     pub activity: String,
@@ -193,8 +193,11 @@ fn run_engine(
     APP.with(|a| *a.borrow_mut() = Some(app));
     control::set_urgent_handler(|u| {
         APP.with(|a| match a.try_borrow_mut() {
-            Ok(mut slot) => slot.as_mut().map(|app| app.urgent(u)).is_some(),
-            Err(_) => false,
+            Ok(mut slot) => slot.as_mut().map_or(control::UrgentOutcome::Deferred, |app| {
+                app.urgent(u);
+                control::UrgentOutcome::Handled
+            }),
+            Err(_) => control::UrgentOutcome::Deferred,
         })
     });
     with_app(|app| {
@@ -380,7 +383,7 @@ impl App {
             ShellMsg::Ui => self.drain_ui(),
             ShellMsg::ShowDashboard => self.sink.open_dashboard(),
             ShellMsg::User(a) => self.feed(Event::User(a)),
-            ShellMsg::Pause(r, on) => self.feed(Event::Pause(r, on)),
+            ShellMsg::Pause { reason, active } => self.feed(Event::Pause { reason, active }),
             ShellMsg::DisplaysChanged => {
                 let e = self.environment_event();
                 self.feed(e);
@@ -475,7 +478,7 @@ impl App {
             calibrated: c.calibrated,
             calibrating: c.calibrating,
             phase: c.phase.into(),
-            gaze: c.gaze.map(|(p, conf)| GazePoint { x: p.x, y: p.y, confidence: conf }),
+            gaze: c.gaze.map(|GazeDot { point, confidence }| GazePoint { x: point.x, y: point.y, confidence }),
             activity,
             window,
             median_error_deg: c.quality.map(|q| q.median_error_deg),
@@ -508,7 +511,7 @@ impl App {
 
     fn urgent(&mut self, u: &control::Urgent) {
         match u {
-            control::Urgent::Suspend => self.feed(Event::Pause(PauseReason::Suspended, true)),
+            control::Urgent::Suspend => self.feed(Event::Pause { reason: PauseReason::Suspended, active: true }),
             control::Urgent::EndSession => self.feed(Event::Shutdown),
         }
     }

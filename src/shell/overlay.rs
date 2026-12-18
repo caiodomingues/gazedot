@@ -12,7 +12,7 @@ use crate::policy::OverlayView;
 
 #[derive(Clone, Debug)]
 pub struct OverlayStyle {
-    pub dot_rgb: [u8; 3],
+    pub target_rgb: [u8; 3],
     pub dot_opacity: f32,
 }
 
@@ -228,7 +228,7 @@ impl Overlay {
                 lens(px, (size, size), [c, c], [c, c], radius, scale);
                 size
             }
-            SpriteKey::Target { dpi, progress_step } => target(px, f32::from(progress_step) / 31.0, dpi as f32 / 96.0, self.style.dot_rgb),
+            SpriteKey::Target { dpi, progress_step } => target(px, f32::from(progress_step) / 31.0, dpi as f32 / 96.0, self.style.target_rgb),
         }
     }
 }

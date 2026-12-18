@@ -116,7 +116,11 @@ impl GazeModel {
         };
         let train: Vec<usize> = train_targets.iter().flat_map(|t| t.iter().copied()).collect();
 
-        type Candidate = (f64, Vec<(MonitorId, f32)>, f64);
+        struct Candidate {
+            lambda: f64,
+            loto_errors_px: Vec<(MonitorId, f32)>,
+            median_error_px: f64,
+        }
         let mut best: Option<Candidate> = None;
         for lambda in LAMBDAS {
             let errors: Vec<(MonitorId, f32)> = train_targets
@@ -128,11 +132,11 @@ impl GazeModel {
                 })
                 .collect();
             let Some(med) = median(errors.iter().map(|e| e.1).collect()) else { continue };
-            if best.as_ref().is_none_or(|b| f64::from(med) < b.2) {
-                best = Some((lambda, errors, f64::from(med)));
+            if best.as_ref().is_none_or(|b| f64::from(med) < b.median_error_px) {
+                best = Some(Candidate { lambda, loto_errors_px: errors, median_error_px: f64::from(med) });
             }
         }
-        let (lambda, loto_errors, _) = best.ok_or_else(too_few)?;
+        let Candidate { lambda, loto_errors_px: loto_errors, .. } = best.ok_or_else(too_few)?;
 
         let validated = validation.len() >= MIN_VALIDATION_TARGETS;
         let errors: Vec<(MonitorId, f32)> = if validated {

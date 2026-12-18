@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::gaze::{CalibrationSample, CalibrationTarget, Observation};
 
 use super::{Mono, OverlayView};
@@ -18,6 +20,20 @@ enum Phase {
 pub(super) enum Progress {
     Running,
     Finished(Vec<CalibrationSample>),
+}
+
+/// Serialized as `[index, total]`, the shape the dashboard reads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "(usize, usize)")]
+pub struct CalibrationPosition {
+    pub index: usize,
+    pub total: usize,
+}
+
+impl From<CalibrationPosition> for (usize, usize) {
+    fn from(p: CalibrationPosition) -> Self {
+        (p.index, p.total)
+    }
 }
 
 pub(super) struct CalibrationRun {
@@ -121,7 +137,7 @@ impl CalibrationRun {
         }
     }
 
-    pub fn position(&self) -> (usize, usize) {
-        (self.index, self.targets.len())
+    pub fn position(&self) -> CalibrationPosition {
+        CalibrationPosition { index: self.index, total: self.targets.len() }
     }
 }

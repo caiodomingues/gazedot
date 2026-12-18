@@ -13,6 +13,12 @@ pub(crate) enum Phase {
     Away,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GazeDot {
+    pub point: DesktopPoint,
+    pub confidence: f32,
+}
+
 #[derive(Default)]
 pub(super) struct Step {
     pub probe: Option<(DesktopPoint, MonitorId)>,
@@ -48,7 +54,7 @@ impl Fixation {
 
 pub(super) struct Presence {
     dot_filter: OneEuro2,
-    dot: Option<(DesktopPoint, f32)>,
+    dot: Option<GazeDot>,
     recent: VecDeque<(DesktopPoint, MonitorId, Mono)>,
     fixation: Option<Fixation>,
     last_probe: Option<Mono>,
@@ -111,7 +117,7 @@ impl Presence {
             }
             GazeEstimate::OnScreen { monitor, point, confidence } => {
                 self.eyes_closed_since = None;
-                self.dot = Some((self.dot_filter.filter(point, captured.0), confidence.clamp(0.0, 1.0)));
+                self.dot = Some(GazeDot { point: self.dot_filter.filter(point, captured.0), confidence: confidence.clamp(0.0, 1.0) });
                 self.recent.push_back((point, monitor, captured));
                 while self.recent.front().is_some_and(|r| captured.since(r.2) > RECENT_WINDOW) {
                     self.recent.pop_front();
@@ -193,7 +199,7 @@ impl Presence {
         self.probe_began
     }
 
-    pub fn dot(&self) -> Option<(DesktopPoint, f32)> {
+    pub fn dot(&self) -> Option<GazeDot> {
         self.dot
     }
 

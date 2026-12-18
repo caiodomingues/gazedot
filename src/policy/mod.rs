@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use crate::gaze::{CalibrationFingerprint, CalibrationSet, DesktopPoint, FitQuality, GazeModel, Observation, ScreenLayout};
 
+pub use calibration::CalibrationPosition;
+pub use presence::GazeDot;
 pub use usage::{Activity, ActivityKind, SpanRow, WindowIdentity};
 
 /// Milliseconds on the process's monotonic clock (QPC).
@@ -69,8 +71,8 @@ pub enum Event {
     /// Nothing happened, but `Desired::wake_at` passed.
     Tick,
     User(UserAction),
-    Pause(PauseReason, bool),
-    /// WM_ENDSESSION or process exit: close the open span now; the shell applies
+    Pause { reason: PauseReason, active: bool },
+    /// WM_ENDSESSION or process exit: write the open span up to now; the shell applies
     /// the resulting effects synchronously before returning.
     Shutdown,
     Dashboard { open: bool, preview: bool },
@@ -181,9 +183,9 @@ pub struct CoreStatus {
     pub paused: bool,
     pub dot_visible: bool,
     pub calibrated: bool,
-    pub calibrating: Option<(usize, usize)>,
+    pub calibrating: Option<CalibrationPosition>,
     pub phase: &'static str,
-    pub gaze: Option<(DesktopPoint, f32)>,
+    pub gaze: Option<GazeDot>,
     pub activity: Option<Activity>,
     pub quality: Option<FitQuality>,
     pub last_fit: Option<Result<FitQuality, String>>,
@@ -191,6 +193,7 @@ pub struct CoreStatus {
 }
 
 const HOLD_TICK: Duration = Duration::from_secs(1);
+const _: () = assert!(HOLD_TICK.as_millis() * 2 <= usage::MAX_GAP.as_millis());
 
 impl Core {
     pub fn new(cfg: CoreConfig, session: SessionId, now: Now) -> Self {
@@ -279,9 +282,9 @@ impl Core {
                 self.presence.restart();
             }
             Event::User(UserAction::Quit) | Event::Shutdown => quitting = true,
-            Event::Pause(r, on) => {
-                if self.paused.has(r) != on {
-                    self.paused.set(r, on);
+            Event::Pause { reason, active } => {
+                if self.paused.has(reason) != active {
+                    self.paused.set(reason, active);
                     self.presence.restart();
                 }
             }
@@ -306,7 +309,7 @@ impl Core {
             self.usage.observe(now, Activity::Unavailable, t, out);
         }
         if quitting {
-            self.usage.close(now, out);
+            self.usage.flush_open_span(now, out);
             out.push(Effect::Quit);
         } else {
             self.usage.checkpoint_if_due(now, self.cfg.checkpoint_every, out);
@@ -330,7 +333,7 @@ impl Core {
             Mode::Tracking if self.dot_visible && !self.paused.any() => self
                 .presence
                 .dot()
-                .map(|(at, conf)| OverlayView::Dot { at, radius_px: self.dot_radius(at), alpha: 0.35 + 0.65 * conf })
+                .map(|GazeDot { point, confidence }| OverlayView::Dot { at: point, radius_px: self.dot_radius(point), alpha: 0.35 + 0.65 * confidence })
                 .unwrap_or(OverlayView::Hidden),
             Mode::Tracking => OverlayView::Hidden,
         };
