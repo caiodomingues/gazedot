@@ -46,7 +46,7 @@ enum SpriteKey {
 
 /// Largest sprite edge: the widest lens with its longest tail and shadow.
 /// The DIB is allocated once at this size (~4 MB).
-const SURFACE: i32 = (crate::policy::LENS_RADIUS_PX.1 as f32 * (2.0 + TAIL_MAX_RADII)) as i32 + 48;
+const SURFACE: i32 = (crate::policy::LENS_RADIUS_PX.1 as f32 * (2.0 + TAIL_MAX_RADII)) as i32 + 128;
 const LENS_STEP: u16 = 10;
 /// Time constant of the tail chasing the lens, seconds.
 const TAIL_TAU_S: f32 = 0.09;
@@ -279,12 +279,12 @@ fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
     }
 }
 
-/// Shadow reach outside the lens, px at 100% scale.
-const LENS_PAD: f32 = 12.0;
+/// Halo reach outside the lens, px at 100% scale.
+const LENS_PAD: f32 = 28.0;
 
-/// A glass lens: a translucent fill that thickens toward the edge, a rim lit
-/// toward the top-left, and a soft dark shadow outside so it reads on light
-/// and dark backgrounds. With a tail it becomes a teardrop: the lens circle
+/// A glass lens: clear inside except a thin sheen along the edge, a rim lit
+/// toward the top-left, and outside a diffuse light halo over a soft shadow,
+/// so it reads on light and dark backgrounds. With a tail it becomes a teardrop: the lens circle
 /// at `head` joined by tangent lines to a smaller circle at `tail`, so a gaze
 /// shift leaves one continuous liquid stroke that drains back into the lens.
 /// Strengths are drawn full; `OverlayStyle::dot_opacity` scales the whole window.
@@ -296,7 +296,6 @@ fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius
     let r2 = radius - (0.55 * radius).min(0.6 * h);
     let rim = 1.6 * scale;
     let feather = 1.5 * scale;
-    let shadow = LENS_PAD * scale;
     for y in 0..size.1 {
         for x in 0..size.0 {
             let (px_, py_) = (x as f32 + 0.5 - head[0], y as f32 + 0.5 - head[1]);
@@ -308,13 +307,18 @@ fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius
             if d <= 0.0 {
                 let depth = -d;
                 let inside = (depth / feather).clamp(0.0, 1.0);
-                let fill = (0.22 + 0.33 * (-depth / (radius * 0.35)).exp()) * inside;
-                let rim_a = coverage(rim - (depth - rim).abs()) * (0.45 + 0.5 * light);
-                put(px, x, y, [255.0; 3], (fill + rim_a).min(1.0));
+                let sheen = 0.30 * (-depth / (7.0 * scale)).exp() * inside;
+                let rim_a = coverage(rim - (depth - rim).abs()) * (0.5 + 0.5 * light);
+                put(px, x, y, [255.0; 3], (sheen + rim_a).min(1.0));
             } else {
-                let hairline = coverage(1.0 * scale - (d - 0.6 * scale).abs()) * 0.45;
-                let fall = 1.0 - (d / shadow).clamp(0.0, 1.0);
-                put(px, x, y, [0.0; 3], hairline.max(0.35 * fall * fall));
+                // Light halo composited over a shadow ring, premultiplied.
+                let glow = 0.38 * (-d / (11.0 * scale)).exp() * (0.6 + 0.4 * light);
+                let shade = 0.30 * (-((d - 3.0 * scale) / (4.0 * scale)).powi(2)).exp();
+                let a = glow + shade * (1.0 - glow);
+                if a > 0.0 {
+                    let white = 255.0 * glow / a;
+                    put(px, x, y, [white; 3], a);
+                }
             }
         }
     }
