@@ -19,7 +19,7 @@ use std::time::Duration;
 
 pub use frame::{Frame, PixelFormat};
 
-use crate::gaze::Observation;
+use crate::gaze::{EyeObservation, FaceObservation, Observation, Px2};
 
 /// Capture format the shell must negotiate. Derived here because only vision
 /// knows what it can preprocess; the shell asks instead of choosing.
@@ -38,39 +38,87 @@ pub struct Vision {
     intrinsics: head_pose::Intrinsics,
     /// Reused input tensors; `observe` does not allocate after the first call.
     scratch: preprocess::Scratch,
-    /// SHA-256 (hex) of the landmark model file; part of `CalibrationFingerprint`.
+    /// SHA-256 (hex) of the landmark model; part of `CalibrationFingerprint`.
     landmark_model_sha256: String,
 }
 
+/// Below this presence probability the landmarks are not a face.
+const MIN_PRESENCE: f32 = 0.5;
+
+/// C920 horizontal field of view in its 4:3 modes, degrees. Only scales depth
+/// (see `head_pose::Intrinsics`).
+const CAMERA_HFOV_DEG: f32 = 64.0;
+
 impl Vision {
-    /// Loads both models from `models_dir` (fetched by `scripts/fetch-models.ps1`,
-    /// which pins their SHA-256). Fails with the missing path named, so a first
-    /// run without models says what to do instead of crashing later.
-    pub fn load(models_dir: &std::path::Path) -> anyhow::Result<Self> {
-        todo!()
+    /// Builds both ONNX Runtime sessions from the embedded models.
+    pub fn load() -> anyhow::Result<Self> {
+        let (nets, landmark_model_sha256) = nets::Nets::load()?;
+        Ok(Vision {
+            nets,
+            roi: roi::RoiTracker::new(),
+            intrinsics: head_pose::Intrinsics::nominal(CAPTURE.width, CAPTURE.height, CAMERA_HFOV_DEG),
+            scratch: preprocess::Scratch::new(),
+            landmark_model_sha256,
+        })
     }
 
     pub fn landmark_model_sha256(&self) -> &str {
         &self.landmark_model_sha256
     }
 
-    /// `since_last` is the gap since the previous processed frame. Beyond
-    /// 400 ms the previous ROI is not trusted (head may have moved more than
-    /// the 1.5x ROI margin), so the detector runs. At 5 fps (200 ms) the ROI is reused.
+    /// `since_last` is the gap since the previous processed frame; beyond
+    /// 400 ms the previous ROI is not trusted and the detector runs.
     pub fn observe(&mut self, frame: &Frame<'_>, since_last: Duration) -> Observation {
-        // TODO:
-        //   let roi = match self.roi.current(since_last) {
-        //       Some(r) => r,
-        //       None => match self.nets.detect(&mut self.scratch, frame) {   // BlazeFace short-range, 128x128 letterbox
-        //           Some(det) => roi::Roi::from_detection(&det),
-        //           None => { self.roi.lose(); return Observation::NoFace }
-        //       }
-        //   };
-        //   let lm = self.nets.landmarks(&mut self.scratch, frame, &roi);    // 478 pts in full-frame px + presence score
-        //   if lm.score < 0.5 { self.roi.lose(); return Observation::NoFace }
-        //   self.roi.update_from(&lm);                                       // next frame's crop, MediaPipe-style
-        //   let head = head_pose::estimate(&lm, &self.intrinsics);
-        //   Observation::Face(FaceObservation { eyes: eye_subset(&lm), head, score: lm.score })
-        todo!()
+        match self.try_observe(frame, since_last) {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(%e, "vision failed on a frame");
+                self.roi.lose();
+                Observation::NoFace
+            }
+        }
+    }
+
+    fn try_observe(&mut self, frame: &Frame<'_>, since_last: Duration) -> anyhow::Result<Observation> {
+        let roi = match self.roi.current(since_last) {
+            Some(r) => r,
+            None => match self.nets.detect(&mut self.scratch, frame)? {
+                Some(det) => roi::Roi::from_detection(&det),
+                None => {
+                    self.roi.lose();
+                    return Ok(Observation::NoFace);
+                }
+            },
+        };
+        let lm = self.nets.landmarks(&mut self.scratch, frame, &roi)?;
+        if lm.score < MIN_PRESENCE {
+            self.roi.lose();
+            return Ok(Observation::NoFace);
+        }
+        self.roi.update_from(&lm);
+        let head = head_pose::estimate(&lm, &self.intrinsics);
+        let p = &lm.points[..];
+        Ok(Observation::Face(FaceObservation {
+            eyes: [
+                eye(p, nets::lm::RIGHT_EYE_OUTER, nets::lm::RIGHT_EYE_INNER, nets::lm::RIGHT_EYE_UPPER, nets::lm::RIGHT_EYE_LOWER, nets::lm::RIGHT_IRIS),
+                eye(p, nets::lm::LEFT_EYE_OUTER, nets::lm::LEFT_EYE_INNER, nets::lm::LEFT_EYE_UPPER, nets::lm::LEFT_EYE_LOWER, nets::lm::LEFT_IRIS),
+            ],
+            head,
+            score: lm.score,
+        }))
+    }
+}
+
+fn eye(p: &[[f32; 3]], outer: usize, inner: usize, upper: usize, lower: usize, iris: [usize; 5]) -> EyeObservation {
+    let px = |i: usize| Px2 { x: p[i][0], y: p[i][1] };
+    let dist = |a: usize, b: usize| ((p[a][0] - p[b][0]).powi(2) + (p[a][1] - p[b][1]).powi(2)).sqrt();
+    EyeObservation {
+        iris_center: px(iris[0]),
+        iris_diameter_px: head_pose::iris_diameter_px(p, iris),
+        inner_corner: px(inner),
+        outer_corner: px(outer),
+        upper_lid: px(upper),
+        lower_lid: px(lower),
+        openness: dist(upper, lower) / dist(outer, inner).max(1.0),
     }
 }

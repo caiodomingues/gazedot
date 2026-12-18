@@ -200,66 +200,82 @@ impl Drop for App {
     }
 }
 
-/// `gazedot bench`: streams the camera at each native rate for `seconds`,
-/// printing delivered fps, process CPU (share of the whole machine) and
-/// working set. Frames are locked and released but not processed: this is the
-/// capture floor every tier pays.
+/// `gazedot bench`: streams the camera at each logging-relevant native rate
+/// for `seconds`, runs vision on every frame, and prints delivered fps, vision
+/// time per frame, face detection rate, the estimated eye distance, process
+/// CPU (share of the whole machine) and working set.
 pub fn bench(cfg: &Config, seconds: u64) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
+    use crate::gaze::Observation;
+
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
     }
+    let mut vision = crate::vision::Vision::load()?;
     let control = control::ControlWindow::create()?;
     let mut camera = camera::Camera::new(control.hwnd(), cfg.camera_name.as_deref());
     let Some(device) = camera.device() else { anyhow::bail!("no camera found") };
     println!("camera: {}", device.identity());
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+    let (_, rss_loaded) = system::process_usage();
+    println!("working set after loading models: {:.1} MB", rss_loaded as f64 / 1_048_576.0);
 
     for fps in [30u32, 10, 5] {
         camera.reconcile(&crate::policy::CameraDemand::Stream { fps, process_every: 1 })?;
-        // Let the stream settle before measuring.
-        let warmup = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < warmup {
-            control::pump(50);
-            while let Some(m) = control::next_message() {
-                if let ShellMsg::Frame(d) = m {
-                    camera.take(d)?;
-                }
-            }
-        }
-        let (cpu0, _) = system::process_usage();
-        let start = Instant::now();
-        let end = start + Duration::from_secs(seconds);
-        let mut frames = 0u32;
-        let mut max_gap = Duration::ZERO;
-        let mut last = Instant::now();
-        while Instant::now() < end {
-            control::pump(100);
-            while let Some(m) = control::next_message() {
-                if let ShellMsg::Frame(d) = m {
-                    if let Some(f) = camera.take(d)? {
-                        let _ = f.frame();
-                        frames += 1;
-                        max_gap = max_gap.max(last.elapsed());
-                        last = Instant::now();
+        let mut last_processed: Option<Instant> = None;
+        let mut run = |camera: &mut camera::Camera, until: Instant, record: &mut dyn FnMut(Duration, &Observation, f32)| -> anyhow::Result<()> {
+            while Instant::now() < until {
+                control::pump(100);
+                while let Some(m) = control::next_message() {
+                    if let ShellMsg::Frame(d) = m {
+                        if let Some(f) = camera.take(d)? {
+                            let since = last_processed.map_or(Duration::MAX, |t| t.elapsed());
+                            let t0 = Instant::now();
+                            let frame = f.frame();
+                            let obs = vision.observe(&frame, since);
+                            record(t0.elapsed(), &obs, frame.mean_luma());
+                            last_processed = Some(Instant::now());
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        };
+        run(&mut camera, Instant::now() + Duration::from_secs(2), &mut |_, _, _| {})?;
+        let (cpu0, _) = system::process_usage();
+        let start = Instant::now();
+        let mut times = Vec::new();
+        let mut faces = 0u32;
+        let mut depth_mm = Vec::new();
+        let mut luma = 0.0f64;
+        run(&mut camera, start + Duration::from_secs(seconds), &mut |t, obs, l| {
+            times.push(t);
+            luma += f64::from(l);
+            if let Observation::Face(f) = obs {
+                faces += 1;
+                depth_mm.push(f.head.eye_mid_mm[2]);
+            }
+        })?;
         let wall = start.elapsed().as_secs_f64();
         let (cpu1, rss) = system::process_usage();
-        let machine = (cpu1 - cpu0).as_secs_f64() / wall / cpus * 100.0;
+        times.sort();
+        depth_mm.sort_by(f32::total_cmp);
+        let pct = |q: f64| times.get(((times.len() as f64 - 1.0) * q) as usize).copied().unwrap_or_default();
         println!(
-            "demand {fps:>2} fps -> native {:>2} fps: delivered {:>5.1} fps, max gap {:>4} ms, CPU {:.2}% of machine, working set {:.1} MB",
+            "native {:>2} fps: {:>5.1} fps processed, brightness {:>3.0}/235, vision p50 {:.1} ms p95 {:.1} ms, face {:>3.0}%, eye distance ~{:.0} mm, CPU {:.2}% of machine, working set {:.1} MB",
             camera.native_fps().unwrap_or(0),
-            f64::from(frames) / wall,
-            max_gap.as_millis(),
-            machine,
+            times.len() as f64 / wall,
+            luma / times.len().max(1) as f64,
+            pct(0.5).as_secs_f64() * 1000.0,
+            pct(0.95).as_secs_f64() * 1000.0,
+            100.0 * f64::from(faces) / times.len().max(1) as f64,
+            depth_mm.get(depth_mm.len() / 2).copied().unwrap_or(0.0),
+            (cpu1 - cpu0).as_secs_f64() / wall / cpus * 100.0,
             rss as f64 / 1_048_576.0
         );
     }

@@ -1,21 +1,20 @@
 //! Landmarks -> head rotation and 3D eye position (camera frame, mm).
 //!
-//! Rotation: weighted Procrustes (Kabsch) between ~30 rigid landmarks
-//! (forehead, nose bridge, cheekbones; no lips/jaw/eyelids, which move) and
-//! the same indices of MediaPipe's canonical face model.
-//! Translation: iris diameter is anatomically ~11.7 mm (low variance across
-//! adults), so depth z = f_px * 11.7 / iris_px; x, y back-projected from the
-//! eye midpoint with the same z. This is what lets the gaze model handle head
-//! translation geometrically.
+//! Rotation: an orthonormal frame built from the landmarks' own 3D positions
+//! (eye corners and cheeks for x, forehead to chin for y). It is not an
+//! absolute head pose (no canonical model), but it is consistent from frame
+//! to frame, which is all the per-user calibration needs.
+//! Translation: the iris diameter is anatomically ~11.7 mm with low variance
+//! across adults, so depth z = fx * 11.7 / iris_px.
 
 use crate::gaze::HeadPose;
 
-use super::nets::Landmarks;
+use super::nets::{Landmarks, lm};
 
-/// Pinhole intrinsics. Without a checkerboard calibration we derive them
-/// from the C920's nominal horizontal FOV at the capture resolution; errors
-/// here become a scale error in z that the per-user ridge fit absorbs
-/// (the user's distance is roughly constant between calibration and use).
+/// Pinhole intrinsics derived from the camera's nominal field of view. Errors
+/// here scale depth uniformly; the per-user fit absorbs that because the
+/// user's distance is roughly the same during calibration and use.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Intrinsics {
     pub fx: f32,
     pub fy: f32,
@@ -24,26 +23,64 @@ pub(super) struct Intrinsics {
 }
 
 impl Intrinsics {
-    /// C920 at 640x480 (4:3 crop): horizontal FOV ≈ 62° (to verify).
     pub fn nominal(width: u32, height: u32, hfov_deg: f32) -> Self {
-        todo!()
+        let fx = width as f32 / 2.0 / (hfov_deg.to_radians() / 2.0).tan();
+        Intrinsics { fx, fy: fx, cx: width as f32 / 2.0, cy: height as f32 / 2.0 }
     }
 }
 
-const IRIS_DIAMETER_MM: f32 = 11.7;
+pub(super) const IRIS_DIAMETER_MM: f32 = 11.7;
 
-/// Canonical-model coordinates of the rigid subset, from MediaPipe's
-/// `canonical_face_model.obj` (Apache-2.0). Indices and positions in one table
-/// so they cannot drift apart.
-static RIGID: &[(u16, [f32; 3])] = &[
-    // (landmark index, canonical xyz in cm) ... ~30 entries, filled at implementation time
-];
+type V3 = [f32; 3];
 
-pub(super) fn estimate(lm: &Landmarks, k: &Intrinsics) -> HeadPose {
-    // TODO:
-    //   1. Kabsch between lm.points[RIGID idx] (x,y px, z px-scale) and RIGID xyz -> R
-    //   2. yaw/pitch/roll from R (camera-frame convention documented on gaze::HeadPose)
-    //   3. iris_px = mean over eyes of iris diameter in px; z = k.fx * IRIS_DIAMETER_MM / iris_px
-    //   4. eye midpoint px -> (x, y) mm via (u - cx) * z / fx, (v - cy) * z / fy
-    todo!()
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn scale(a: V3, s: f32) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm(a: V3) -> V3 {
+    let n = dot(a, a).sqrt().max(1e-6);
+    scale(a, 1.0 / n)
+}
+
+/// Iris diameter in px: mean of its horizontal and vertical contour spans.
+pub(super) fn iris_diameter_px(p: &[[f32; 3]], iris: [usize; 5]) -> f32 {
+    let d = |a: usize, b: usize| ((p[a][0] - p[b][0]).powi(2) + (p[a][1] - p[b][1]).powi(2)).sqrt();
+    (d(iris[1], iris[3]) + d(iris[2], iris[4])) / 2.0
+}
+
+pub(super) fn estimate(landmarks: &Landmarks, k: &Intrinsics) -> HeadPose {
+    let p = &landmarks.points;
+    let mean = |ids: &[usize]| scale(ids.iter().fold([0.0; 3], |acc, &i| add(acc, p[i])), 1.0 / ids.len() as f32);
+    let x = norm(sub(
+        mean(&[lm::LEFT_EYE_OUTER, lm::LEFT_EYE_INNER, lm::LEFT_CHEEK]),
+        mean(&[lm::RIGHT_EYE_OUTER, lm::RIGHT_EYE_INNER, lm::RIGHT_CHEEK]),
+    ));
+    let down = sub(p[lm::CHIN], p[lm::FOREHEAD]);
+    let y = norm(sub(down, scale(x, dot(down, x))));
+    let z = cross(x, y);
+    let roll = (p[lm::LEFT_EYE_OUTER][1] - p[lm::RIGHT_EYE_OUTER][1]).atan2(p[lm::LEFT_EYE_OUTER][0] - p[lm::RIGHT_EYE_OUTER][0]);
+    let rotation = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
+
+    let iris_px = (iris_diameter_px(&p[..], lm::RIGHT_IRIS) + iris_diameter_px(&p[..], lm::LEFT_IRIS)) / 2.0;
+    let depth = k.fx * IRIS_DIAMETER_MM / iris_px.max(1.0);
+    let (ex, ey) = (
+        (p[lm::RIGHT_IRIS[0]][0] + p[lm::LEFT_IRIS[0]][0]) / 2.0,
+        (p[lm::RIGHT_IRIS[0]][1] + p[lm::LEFT_IRIS[0]][1]) / 2.0,
+    );
+    HeadPose {
+        rotation,
+        roll,
+        eye_mid_mm: [(ex - k.cx) * depth / k.fx, (ey - k.cy) * depth / k.fy, depth],
+    }
 }

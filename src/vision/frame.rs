@@ -29,6 +29,19 @@ impl<'a> Frame<'a> {
         (width % 2 == 0 && stride >= row && bytes.len() >= needed).then_some(Frame { bytes, width, height, stride, format })
     }
 
+    /// Mean luma over a sparse grid, 16..=235 for limited-range video; ~16
+    /// means the lens is covered or the scene is dark.
+    pub fn mean_luma(&self) -> f32 {
+        let (mut sum, mut n) = (0u32, 0u32);
+        for y in (0..self.height as i32).step_by(8) {
+            for x in (0..self.width as i32).step_by(8) {
+                sum += u32::from(self.luma(x, y));
+                n += 1;
+            }
+        }
+        sum as f32 / n.max(1) as f32
+    }
+
     /// Luma at an integer pixel (clamped to the frame).
     #[inline]
     pub(super) fn luma(&self, x: i32, y: i32) -> u8 {

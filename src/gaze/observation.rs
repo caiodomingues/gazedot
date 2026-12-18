@@ -50,15 +50,18 @@ pub struct EyeObservation {
     pub openness: f32,
 }
 
-/// Head pose in the camera frame: +x toward the screens' right, +y down,
-/// +z from the camera toward the user. Millimetres and radians.
+/// Head pose in the camera frame: +x image right (the user's left), +y image
+/// down, +z from the camera into the scene (toward the user). Millimetres.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct HeadPose {
-    pub yaw: f32,
-    pub pitch: f32,
+    /// Columns are the head's x (user's right-to-left eye line), y (down the
+    /// face) and z (into the head) axes in camera coordinates: `R * v_head = v_cam`.
+    /// Frame-to-frame consistent, not anatomically absolute.
+    pub rotation: [[f32; 3]; 3],
+    /// Image-plane angle of the eye line, radians; removes roll from eye features.
     pub roll: f32,
-    /// Midpoint between the two eyeball centres. Depth comes from the iris
-    /// diameter (anatomical constant ~11.7 mm) and the camera focal length.
+    /// Midpoint between the two irises. Depth comes from the iris diameter
+    /// (anatomical constant ~11.7 mm) and the camera focal length.
     pub eye_mid_mm: [f32; 3],
 }
 
@@ -66,6 +69,31 @@ impl FaceObservation {
     /// Both eyes below the openness threshold. Blink vs. sleep vs. looking
     /// down is a *duration* question and therefore core policy, not decided here.
     pub fn eyes_closed(&self) -> bool {
-        todo!()
+        self.eyes.iter().all(|e| e.openness < CLOSED_OPENNESS)
+    }
+}
+
+/// Lid gap / corner distance below which an eye counts as closed.
+pub const CLOSED_OPENNESS: f32 = 0.12;
+
+impl HeadPose {
+    /// Rotates a head-frame direction into the camera frame.
+    pub fn to_camera(&self, v: [f32; 3]) -> [f32; 3] {
+        let r = &self.rotation;
+        [
+            r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+            r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+            r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+        ]
+    }
+
+    /// Rotates a camera-frame direction into the head frame (Rᵀ).
+    pub fn to_head(&self, v: [f32; 3]) -> [f32; 3] {
+        let r = &self.rotation;
+        [
+            r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2],
+            r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2],
+            r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2],
+        ]
     }
 }
