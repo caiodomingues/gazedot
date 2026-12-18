@@ -105,17 +105,22 @@ impl PartialEq for WindowIdentity {
 }
 
 impl Activity {
-    /// Same span continues. Defined here once; `SpanLog` is the only caller.
+    /// Same span continues.
     fn continues(&self, other: &Activity) -> bool {
-        todo!()
+        match (self, other) {
+            (Activity::Attending(a), Activity::Attending(b)) => a == b,
+            (a, b) => a.kind() == b.kind(),
+        }
     }
 
     /// How long a candidate must hold before it replaces the open span.
-    fn dwell(&self, cfg_switch: Duration, cfg_off_screen: Duration) -> Duration {
-        // TODO: Attending -> switch_dwell (600 ms); OffScreen -> off_screen_dwell (1500 ms);
-        //   Away / Present -> 0 (already debounced upstream by away_after);
-        //   Paused / Unavailable -> 0 (explicit user/system fact).
-        todo!()
+    /// Away and Present are already debounced upstream; Paused and Unavailable are facts.
+    fn dwell(&self, switch: Duration, off_screen: Duration) -> Duration {
+        match self {
+            Activity::Attending(_) => switch,
+            Activity::OffScreen => off_screen,
+            Activity::Present | Activity::Away | Activity::Paused | Activity::Unavailable => Duration::ZERO,
+        }
     }
 }
 
@@ -149,6 +154,8 @@ pub(super) struct SpanLog {
     session: SessionId,
     /// End of the last closed span; the next span's wall start is clamped to it.
     last_end_wall: WallMs,
+    /// Monotonic end of the last closed span: no later span may start before it.
+    floor: Mono,
     next_seq: u32,
     open: Option<Open>,
     candidate: Option<Candidate>,
@@ -159,51 +166,251 @@ pub(super) struct SpanLog {
 
 impl SpanLog {
     pub fn new(session: SessionId, switch_dwell: Duration, off_screen_dwell: Duration) -> Self {
-        todo!()
+        SpanLog {
+            session,
+            last_end_wall: WallMs(i64::MIN),
+            floor: Mono(0),
+            next_seq: 0,
+            open: None,
+            candidate: None,
+            last_checkpoint: Mono(0),
+            switch_dwell,
+            off_screen_dwell,
+        }
     }
 
     /// Feed one sample. `began` is when this activity actually started
     /// (fixation start, first face-less frame), `now` is when we learned it.
     pub fn observe(&mut self, now: Now, activity: Activity, began: Mono, out: &mut Vec<Effect>) {
-        // TODO:
-        //   if open and now.mono - open.last_confirmed > MAX_GAP { close open at last_confirmed; open = None }
-        //   let began = max(began, self.open.last_confirmed)   // never rewrite confirmed time
-        //   match &mut self.open {
-        //     None => open(activity, began)           // first sample of the session
-        //     Some(o) if o.activity.continues(&activity) => { o.last_confirmed = now.mono; self.candidate = None }
-        //                                              // excursion abandoned: a 300 ms glance at Slack never existed
-        //     Some(_) => {
-        //        match &mut self.candidate {
-        //          Some(c) if c.activity.continues(&activity) => c.last_seen = now.mono,
-        //          _ => self.candidate = Some(Candidate { activity, began, last_seen: now.mono }),
-        //        }
-        //        let c = self.candidate.as_ref().unwrap();
-        //        if now.mono - c.began >= c.activity.dwell(..) {
-        //            close open at c.began  (emit UpsertSpan with end = wall(c.began))
-        //            open c.activity at c.began (emit UpsertSpan with end = start)
-        //            self.candidate = None
-        //        }
-        //     }
-        //   }
-        //   opening at `m`: start_wall = max(self.last_end_wall, now.wall - (now.mono - m))
-        //   any end at `t`: open.start_wall + (t - open.start)
-        todo!()
+        if let Some(o) = &self.open {
+            if now.mono.since(o.last_confirmed) > MAX_GAP {
+                let at = o.last_confirmed;
+                self.close_open_at(at, out);
+                self.candidate = None;
+            }
+        }
+        let began = began.max(self.floor).min(now.mono);
+
+        let Some(open) = &mut self.open else {
+            self.open_at(now, activity, began, out);
+            return;
+        };
+        if open.activity.continues(&activity) {
+            open.last_confirmed = now.mono;
+            self.candidate = None;
+            return;
+        }
+        let began = began.max(open.last_confirmed);
+        match &mut self.candidate {
+            Some(c) if c.activity.continues(&activity) => c.last_seen = now.mono,
+            _ => self.candidate = Some(Candidate { activity, began, last_seen: now.mono }),
+        }
+        let c = self.candidate.as_ref().expect("set above");
+        if now.mono.since(c.began) >= c.activity.dwell(self.switch_dwell, self.off_screen_dwell) {
+            let c = self.candidate.take().expect("set above");
+            self.close_open_at(c.began, out);
+            self.open_at(now, c.activity, c.began, out);
+            if let Some(o) = &mut self.open {
+                o.last_confirmed = c.last_seen;
+            }
+        }
     }
 
     /// Re-emit the open span with `end = now` if `every` has elapsed. This is
     /// the crash-safety bound: at most `every` of usage is lost on a hard kill.
     pub fn checkpoint_if_due(&mut self, now: Now, every: Duration, out: &mut Vec<Effect>) {
-        todo!()
+        if self.open.is_some() && now.mono >= self.next_checkpoint(every) {
+            self.emit(now.mono, out);
+            self.last_checkpoint = now.mono;
+        }
     }
 
     pub fn next_checkpoint(&self, every: Duration) -> Mono {
-        todo!()
+        self.last_checkpoint.plus(every)
     }
 
     /// Final upsert with `end = now`. Idempotent: a second close re-emits the same row.
+    /// The span stays open so a later Shutdown after Quit is harmless.
     pub fn close(&mut self, now: Now, out: &mut Vec<Effect>) {
-        // TODO: if let Some(o) = &self.open { out.push(Effect::Persist(StoreOp::UpsertSpan(row(o, end = now.wall)))) }
-        //   keep `open` so a later Shutdown after Quit is harmless.
-        todo!()
+        self.emit(now.mono, out);
+    }
+
+    fn open_at(&mut self, now: Now, activity: Activity, at: Mono, out: &mut Vec<Effect>) {
+        let backdate = now.mono.since(at).as_millis() as i64;
+        let start_wall = WallMs((now.wall.0 - backdate).max(self.last_end_wall.0));
+        self.open = Some(Open { seq: self.next_seq, activity, start: at, start_wall, last_confirmed: now.mono });
+        self.next_seq += 1;
+        self.last_checkpoint = now.mono;
+        self.emit(at, out);
+    }
+
+    fn close_open_at(&mut self, at: Mono, out: &mut Vec<Effect>) {
+        if let Some(o) = &self.open {
+            let at = at.max(o.start);
+            self.emit(at, out);
+            self.last_end_wall = Self::wall(o, at);
+            self.floor = at;
+            self.open = None;
+        }
+    }
+
+    fn emit(&self, end: Mono, out: &mut Vec<Effect>) {
+        if let Some(o) = &self.open {
+            out.push(Effect::Persist(StoreOp::UpsertSpan(SpanRow {
+                session: self.session,
+                seq: o.seq,
+                start: o.start_wall,
+                end: Self::wall(o, end.max(o.start)),
+                activity: o.activity.clone(),
+            })));
+        }
+    }
+
+    fn wall(o: &Open, t: Mono) -> WallMs {
+        WallMs(o.start_wall.0 + t.since(o.start).as_millis() as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SWITCH: Duration = Duration::from_millis(600);
+    const OFF: Duration = Duration::from_millis(1500);
+
+    fn now(ms: u64) -> Now {
+        Now { mono: Mono(ms), wall: WallMs(1_000_000 + ms as i64), input_idle: Duration::ZERO }
+    }
+
+    fn win(title: &str) -> Activity {
+        Activity::Attending(WindowIdentity { hwnd: 1, pid: 2, exe: Arc::from("C:\\app.exe"), title: title.into() })
+    }
+
+    fn rows(out: &[Effect]) -> Vec<SpanRow> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::Persist(StoreOp::UpsertSpan(r)) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Last row per seq, i.e. what the database holds after applying every upsert.
+    fn table(out: &[Effect]) -> Vec<SpanRow> {
+        let mut t: Vec<SpanRow> = Vec::new();
+        for r in rows(out) {
+            match t.iter_mut().find(|x| x.seq == r.seq) {
+                Some(x) => *x = r,
+                None => t.push(r),
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn glance_shorter_than_dwell_never_exists() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        log.observe(now(1000), win("a"), Mono(1000), &mut out);
+        log.observe(now(1100), win("b"), Mono(1100), &mut out);
+        log.observe(now(1400), win("a"), Mono(1400), &mut out);
+        log.observe(now(3000), win("a"), Mono(3000), &mut out);
+        log.close(now(3000), &mut out);
+        let t = table(&out);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].end.0 - t[0].start.0, 3000);
+    }
+
+    #[test]
+    fn switch_is_backdated_and_spans_tile() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        log.observe(now(1000), win("a"), Mono(1000), &mut out);
+        log.observe(now(1200), win("b"), Mono(1200), &mut out);
+        log.observe(now(1900), win("b"), Mono(1900), &mut out);
+        log.close(now(2500), &mut out);
+        let t = table(&out);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].end, t[1].start);
+        assert_eq!(t[1].start.0, 1_001_200);
+        assert_eq!(t[1].end.0, 1_002_500);
+    }
+
+    #[test]
+    fn began_cannot_reclaim_confirmed_time() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        log.observe(now(2000), win("a"), Mono(0), &mut out);
+        // A re-probe of the same fixation finds a new title; its fixation began at 0.
+        log.observe(now(2700), win("a2"), Mono(0), &mut out);
+        let t = table(&out);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[1].start.0, 1_002_000);
+    }
+
+    #[test]
+    fn end_never_precedes_start_when_wall_clock_jumps_back() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        let mut jumped = now(5000);
+        jumped.wall = WallMs(0);
+        log.observe(jumped, Activity::Away, Mono(4000), &mut out);
+        let mut later = now(6000);
+        later.wall = WallMs(1000);
+        log.close(later, &mut out);
+        for r in rows(&out) {
+            assert!(r.end >= r.start, "{r:?}");
+        }
+        let t = table(&out);
+        assert!(t[1].start >= t[0].end);
+    }
+
+    #[test]
+    fn gap_closes_span_at_last_confirmed() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        log.observe(now(1000), win("a"), Mono(1000), &mut out);
+        log.observe(now(60_000), win("a"), Mono(60_000), &mut out);
+        let t = table(&out);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].end.0, 1_001_000);
+        assert_eq!(t[1].start.0, 1_060_000);
+    }
+
+    #[test]
+    fn checkpoint_and_close_reemit_same_key() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        let every = Duration::from_secs(30);
+        log.observe(now(0), Activity::Present, Mono(0), &mut out);
+        log.checkpoint_if_due(now(10_000), every, &mut out);
+        assert_eq!(rows(&out).len(), 1);
+        for ms in (2_000..=30_000).step_by(2000) {
+            log.observe(now(ms), Activity::Present, Mono(ms), &mut out);
+        }
+        log.checkpoint_if_due(now(30_000), every, &mut out);
+        log.close(now(31_000), &mut out);
+        log.close(now(31_000), &mut out);
+        let r = rows(&out);
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|x| x.seq == 0));
+        assert_eq!(r[3].end.0, 1_031_000);
+    }
+
+    #[test]
+    fn non_window_activities_switch_without_dwell() {
+        let mut log = SpanLog::new(SessionId(1), SWITCH, OFF);
+        let mut out = Vec::new();
+        log.observe(now(0), win("a"), Mono(0), &mut out);
+        log.observe(now(4000), Activity::Away, Mono(1000), &mut out);
+        let t = table(&out);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[1].start.0, 1_001_000);
+        assert_eq!(t[1].activity.kind(), ActivityKind::Away);
     }
 }

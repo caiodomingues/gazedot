@@ -32,6 +32,17 @@ pub use usage::{Activity, ActivityKind, SpanRow, WindowIdentity};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mono(pub u64);
 
+impl Mono {
+    /// Saturating: an "earlier" that is actually later yields zero.
+    pub fn since(self, earlier: Mono) -> Duration {
+        Duration::from_millis(self.0.saturating_sub(earlier.0))
+    }
+
+    pub fn plus(self, d: Duration) -> Mono {
+        Mono(self.0 + d.as_millis() as u64)
+    }
+}
+
 /// Unix epoch milliseconds (UTC). Only ever written to the database.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WallMs(pub i64);
