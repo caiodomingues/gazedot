@@ -604,14 +604,26 @@ fn hotkey_label(a: HotkeyAction) -> &'static str {
     }
 }
 
+fn quality_detail(q: &crate::gaze::FitQuality) -> String {
+    let mut s = String::from(if q.validated { " nos pontos de validação" } else { "" });
+    match q.dropped_targets {
+        0 => {}
+        1 => s.push_str("; 1 alvo descartado por não ter sido olhado a tempo"),
+        n => s.push_str(&format!("; {n} alvos descartados por não terem sido olhados a tempo")),
+    }
+    s
+}
+
 fn notice_text(n: &Notice) -> String {
     match n {
         Notice::NeedsCalibration => "Sem calibração para estes monitores e esta câmera: calibre para ver o ponto do olhar.".into(),
         Notice::CalibrationSaved(q) if q.median_error_deg > crate::gaze::LOW_ACCURACY_DEG => format!(
-            "Calibração salva com baixa precisão: erro mediano {:.1}°, p90 {:.1}°. Janelas pequenas podem ser atribuídas errado; recalibrar com a cabeça se movendo naturalmente pode melhorar.",
-            q.median_error_deg, q.p90_error_deg
+            "Calibração salva com baixa precisão: erro mediano {:.1}°, p90 {:.1}°{}. Janelas pequenas podem ser atribuídas errado; recalibrar com a cabeça se movendo naturalmente pode melhorar.",
+            q.median_error_deg,
+            q.p90_error_deg,
+            quality_detail(q)
         ),
-        Notice::CalibrationSaved(q) => format!("Calibração salva: erro mediano {:.1}°, p90 {:.1}°.", q.median_error_deg, q.p90_error_deg),
+        Notice::CalibrationSaved(q) => format!("Calibração salva: erro mediano {:.1}°, p90 {:.1}°{}.", q.median_error_deg, q.p90_error_deg, quality_detail(q)),
         Notice::CalibrationFailed(e) => format!("Calibração falhou: {e}"),
         Notice::CameraUnavailable => "Câmera indisponível (em uso por outro app ou desconectada).".into(),
     }

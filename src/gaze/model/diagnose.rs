@@ -91,6 +91,17 @@ pub fn report(set: &CalibrationSet, against: Option<&CalibrationSet>, layout: &S
         return out;
     };
     let _ = writeln!(out, "\nlambda {lambda}");
+    match GazeModel::fit(set, layout) {
+        Ok(m) => {
+            let q = m.quality;
+            let source = if q.validated { "validation targets" } else { "leave-one-target-out" };
+            let radii: Vec<String> = m.radii().iter().map(|(mon, r)| format!("mon {} {r} px", mon.0 + 1)).collect();
+            let _ = writeln!(out, "fit: median {:.1}° p90 {:.1}° on {source}, {} target(s) dropped, radius {}", q.median_error_deg, q.p90_error_deg, q.dropped_targets, radii.join(", "));
+        }
+        Err(e) => {
+            let _ = writeln!(out, "fit: {e}");
+        }
+    }
     summarize(&mut out, "leave-one-target-out", &loto);
     let all: Vec<usize> = (0..p.len()).collect();
     let Some(model) = fit_once(&p, &all, lambda, layout) else { return out };

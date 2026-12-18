@@ -35,6 +35,10 @@ pub struct CalibrationFingerprint {
 pub struct CalibrationSample {
     pub face: FaceObservation,
     pub target: DesktopPoint,
+    /// Shown only to measure the fit: kept out of training while the error
+    /// is measured, so the reported error is what unseen points get.
+    #[serde(default)]
+    pub validation: bool,
 }
 
 /// What gets persisted. Invariant: every sample was captured under `fingerprint`.
@@ -56,10 +60,15 @@ pub enum GazeEstimate {
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FitQuality {
-    /// Leave-one-target-out error, degrees of visual angle, median over targets.
+    /// Error on the validation targets (leave-one-target-out on runs that
+    /// have too few of them), degrees of visual angle, median over targets.
     pub median_error_deg: f32,
     /// Same, 90th percentile. The far edge of the far monitor dominates this.
     pub p90_error_deg: f32,
+    /// Whether the error comes from validation targets.
+    pub validated: bool,
+    /// Training targets dropped as outliers before the final fit.
+    pub dropped_targets: u8,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +108,15 @@ const MAX_MEDIAN_ERROR_DEG: f32 = 12.0;
 /// Fits worse than this are kept but flagged to the user.
 pub const LOW_ACCURACY_DEG: f32 = 6.0;
 const LAMBDAS: [f64; 4] = [1e-3, 1e-2, 1e-1, 1.0];
+/// Fewer usable validation targets than this and the error falls back to
+/// leave-one-target-out over the training targets.
+const MIN_VALIDATION_TARGETS: usize = 3;
+/// A training target whose in-sample error exceeds this multiple of the
+/// median target's (and `OUTLIER_MIN_DEG`) is a target the user did not
+/// look at in time; it is dropped and the fit redone.
+const OUTLIER_RATIO: f32 = 2.5;
+const OUTLIER_MIN_DEG: f32 = 3.0;
+const MAX_DROPPED_TARGETS: usize = 2;
 /// Pull of the residual affine toward identity, per sample.
 const AFFINE_PRIOR: f64 = 0.05;
 
@@ -107,11 +125,36 @@ impl GazeModel {
     pub fn fit(set: &CalibrationSet, layout: &ScreenLayout) -> Result<GazeModel, FitError> {
         let prepared = prepare(set, layout);
         let targets = group_targets(&prepared);
-        let usable: Vec<&Vec<usize>> = targets.iter().filter(|t| t.len() >= MIN_SAMPLES_PER_TARGET).collect();
-        if usable.len() < MIN_TARGETS {
-            return Err(FitError::TooFewTargets { usable: usable.len(), required: MIN_TARGETS });
+        let usable = |validation: bool| -> Vec<&Vec<usize>> {
+            targets.iter().filter(|t| t.len() >= MIN_SAMPLES_PER_TARGET && prepared[t[0]].validation == validation).collect()
+        };
+        let (mut train_targets, validation) = (usable(false), usable(true));
+        if train_targets.len() < MIN_TARGETS {
+            return Err(FitError::TooFewTargets { usable: train_targets.len(), required: MIN_TARGETS });
         }
-        let keep: Vec<usize> = usable.iter().flat_map(|t| t.iter().copied()).collect();
+        let too_few = || FitError::TooFewTargets { usable: 0, required: MIN_TARGETS };
+        let distance = median(prepared.iter().map(|s| s.eye[2]).collect()).unwrap_or(600.0);
+        let deg = |m: MonitorId, px: f32| (px * layout.mm_per_px(m) / distance).atan().to_degrees();
+        let target_error = |model: &GazeModel, t: &[usize]| median(t.iter().map(|&i| model.error_px(&prepared[i], layout)).collect());
+
+        let dropped = {
+            let all: Vec<usize> = train_targets.iter().flat_map(|t| t.iter().copied()).collect();
+            let model = fit_once(&prepared, &all, 1e-2, layout).ok_or_else(too_few)?;
+            let errs: Vec<f32> = train_targets
+                .iter()
+                .map(|t| target_error(&model, t).map_or(f32::MAX, |px| deg(prepared[t[0]].monitor, px)))
+                .collect();
+            let limit = (median(errs.clone()).unwrap_or(f32::MAX) * OUTLIER_RATIO).max(OUTLIER_MIN_DEG);
+            let mut worst: Vec<usize> = (0..errs.len()).filter(|&i| errs[i] > limit).collect();
+            worst.sort_by(|a, b| errs[*b].total_cmp(&errs[*a]));
+            worst.truncate(MAX_DROPPED_TARGETS.min(train_targets.len() - MIN_TARGETS));
+            worst.sort_unstable_by(|a, b| b.cmp(a));
+            for &i in &worst {
+                train_targets.remove(i);
+            }
+            worst.len()
+        };
+        let train: Vec<usize> = train_targets.iter().flat_map(|t| t.iter().copied()).collect();
 
         // Choose λ by leave-one-target-out error; samples of one target are
         // correlated, so leave-one-sample-out would make every λ look perfect.
@@ -119,13 +162,12 @@ impl GazeModel {
         type Candidate = (f64, Vec<(MonitorId, f32)>, f64);
         let mut best: Option<Candidate> = None;
         for lambda in LAMBDAS {
-            let errors: Vec<(MonitorId, f32)> = usable
+            let errors: Vec<(MonitorId, f32)> = train_targets
                 .iter()
                 .filter_map(|held| {
-                    let train: Vec<usize> = keep.iter().copied().filter(|i| !held.contains(i)).collect();
-                    let model = fit_once(&prepared, &train, lambda, layout)?;
-                    let errs: Vec<f32> = held.iter().map(|&i| model.error_px(&prepared[i], layout)).collect();
-                    Some((prepared[held[0]].monitor, median(errs)?))
+                    let rest: Vec<usize> = train.iter().copied().filter(|i| !held.contains(i)).collect();
+                    let model = fit_once(&prepared, &rest, lambda, layout)?;
+                    Some((prepared[held[0]].monitor, target_error(&model, held)?))
                 })
                 .collect();
             let Some(med) = median(errors.iter().map(|e| e.1).collect()) else { continue };
@@ -133,16 +175,26 @@ impl GazeModel {
                 best = Some((lambda, errors, f64::from(med)));
             }
         }
-        let (lambda, errors, _) = best.ok_or(FitError::TooFewTargets { usable: 0, required: MIN_TARGETS })?;
-        let mut model = fit_once(&prepared, &keep, lambda, layout).ok_or(FitError::TooFewTargets { usable: 0, required: MIN_TARGETS })?;
+        let (lambda, loto_errors, _) = best.ok_or_else(too_few)?;
 
-        let distance = median(keep.iter().map(|&i| prepared[i].eye[2]).collect()).unwrap_or(600.0);
-        let deg = |m: MonitorId, px: f32| (px * layout.mm_per_px(m) / distance).atan().to_degrees();
+        let validated = validation.len() >= MIN_VALIDATION_TARGETS;
+        let errors = if validated {
+            let model = fit_once(&prepared, &train, lambda, layout).ok_or_else(too_few)?;
+            validation.iter().filter_map(|t| Some((prepared[t[0]].monitor, target_error(&model, t)?))).collect()
+        } else {
+            loto_errors
+        };
+        // Once measured, the validation samples also train the final model.
+        let all: Vec<usize> = train.iter().copied().chain(validation.iter().flat_map(|t| t.iter().copied())).collect();
+        let mut model = fit_once(&prepared, &all, lambda, layout).ok_or_else(too_few)?;
+
         let mut degs: Vec<f32> = errors.iter().map(|(m, px)| deg(*m, *px)).collect();
         degs.sort_by(f32::total_cmp);
         let quality = FitQuality {
             median_error_deg: degs[degs.len() / 2],
             p90_error_deg: degs[(degs.len() * 9 / 10).min(degs.len() - 1)],
+            validated,
+            dropped_targets: dropped as u8,
         };
         if quality.median_error_deg > MAX_MEDIAN_ERROR_DEG {
             return Err(FitError::TooInaccurate(quality.median_error_deg));
@@ -238,6 +290,7 @@ impl GazeModel {
 struct Prepared {
     face: FaceObservation,
     target: DesktopPoint,
+    validation: bool,
     monitor: MonitorId,
     eye: [f32; 3],
     x: Features,
@@ -257,7 +310,7 @@ fn prepare(set: &CalibrationSet, layout: &ScreenLayout) -> Vec<Prepared> {
                 return None;
             }
             let y = [f64::from(d[0] / -d[2]), f64::from(d[1] / -d[2])];
-            Some(Prepared { face: s.face.clone(), target: s.target, monitor, eye: e, x: features::features(&s.face), y })
+            Some(Prepared { face: s.face.clone(), target: s.target, validation: s.validation, monitor, eye: e, x: features::features(&s.face), y })
         })
         .collect()
 }
@@ -314,7 +367,7 @@ fn fit_once(p: &[Prepared], train: &[usize], lambda: f64, layout: &ScreenLayout)
         weights: [w0.into(), w1.into()],
         residual: Vec::new(),
         radius_px: Vec::new(),
-        quality: FitQuality { median_error_deg: 0.0, p90_error_deg: 0.0 },
+        quality: FitQuality { median_error_deg: 0.0, p90_error_deg: 0.0, validated: false, dropped_targets: 0 },
     };
 
     // Residual affine per monitor, shrunk toward identity.
@@ -401,9 +454,9 @@ pub(crate) mod tests {
 
     pub(crate) fn calibration(layout: &ScreenLayout, eye: [f32; 3]) -> CalibrationSet {
         let mut samples = Vec::new();
-        for (ti, (_, target)) in layout.calibration_targets().into_iter().enumerate() {
+        for (ti, target) in layout.calibration_targets().into_iter().enumerate() {
             for k in 0..20 {
-                samples.push(CalibrationSample { face: synthetic_face(layout, eye, target, 0.6, (ti * 100 + k) as u32), target });
+                samples.push(CalibrationSample { face: synthetic_face(layout, eye, target.at, 0.6, (ti * 100 + k) as u32), target: target.at, validation: target.validation });
             }
         }
         CalibrationSet {
@@ -448,6 +501,26 @@ pub(crate) mod tests {
             let err = (((point.x - target.x).pow(2) + (point.y - target.y).pow(2)) as f32).sqrt();
             assert!(err < 120.0, "yaw {yaw}: {target:?} -> {point:?}");
         }
+    }
+
+    #[test]
+    fn error_is_measured_on_validation_targets() {
+        let layout = two_monitors();
+        let q = GazeModel::fit(&calibration(&layout, [0.0, 250.0, 600.0]), &layout).unwrap().quality;
+        assert!(q.validated && q.dropped_targets == 0 && q.median_error_deg < 1.5, "{q:?}");
+    }
+
+    #[test]
+    fn a_target_looked_away_from_is_dropped() {
+        let layout = two_monitors();
+        let mut set = calibration(&layout, [0.0, 250.0, 600.0]);
+        let bad = set.samples.iter().find(|s| !s.validation).unwrap().target;
+        let elsewhere = DesktopPoint { x: bad.x + 500, y: bad.y + 400 };
+        for (k, s) in set.samples.iter_mut().filter(|s| s.target == bad).enumerate() {
+            s.face = synthetic_face(&layout, [0.0, 250.0, 600.0], elsewhere, 0.6, 9000 + k as u32);
+        }
+        let q = GazeModel::fit(&set, &layout).unwrap().quality;
+        assert!(q.dropped_targets == 1 && q.median_error_deg < 1.5, "{q:?}");
     }
 
     #[test]

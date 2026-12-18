@@ -615,7 +615,7 @@ mod tests {
         assert_eq!(core.desired().camera, CameraDemand::Stream { fps: 30, process_every: 1 });
         let mut saved = false;
         let mut ms = 10;
-        while core.status().calibrating.is_some() && ms < 60_000 {
+        while core.status().calibrating.is_some() && ms < 90_000 {
             ms += 33;
             let OverlayView::Target { at, .. } = core.desired().overlay else { panic!("no target") };
             let face = synthetic_face(&two_monitors(), EYE, at, 0.4, ms as u32);
@@ -630,7 +630,7 @@ mod tests {
             }
         }
         assert!(saved, "calibration did not save (ended at {ms} ms, last fit {:?})", core.status().last_fit);
-        assert!(ms < 50_000, "24 targets should take about 40 s, took {ms} ms");
+        assert!(ms < 60_000, "30 targets should take about 50 s, took {ms} ms");
         let status = core.status();
         assert!(status.calibrated && status.quality.unwrap().median_error_deg < 2.0, "{status:?}");
     }

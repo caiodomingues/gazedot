@@ -24,6 +24,15 @@ pub struct DesktopPoint {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MonitorId(pub(crate) u8);
 
+/// One point of a calibration run.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CalibrationTarget {
+    pub monitor: MonitorId,
+    pub at: DesktopPoint,
+    /// Measures the fit instead of training it (see `CalibrationSample::validation`).
+    pub validation: bool,
+}
+
 /// What the shell reads from Windows for one monitor. Domain type, no HMONITOR.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
@@ -196,18 +205,20 @@ impl ScreenLayout {
 
     /// 3x3 grid per monitor at 10/50/90 % of each axis, monitor by monitor,
     /// snake order within a monitor so consecutive targets are adjacent.
-    pub fn calibration_targets(&self) -> Vec<(MonitorId, DesktopPoint)> {
+    pub fn calibration_targets(&self) -> Vec<CalibrationTarget> {
         let mut out = Vec::new();
         for (i, m) in self.monitors.iter().enumerate() {
+            let at = |fx: f32, fy: f32| DesktopPoint { x: m.info.left + (fx * m.info.width as f32) as i32, y: m.info.top + (fy * m.info.height as f32) as i32 };
             for (row, fy) in [0.1f32, 0.5, 0.9].into_iter().enumerate() {
                 let cols = [0.1f32, 0.37, 0.63, 0.9];
                 let order: Vec<f32> = if row % 2 == 0 { cols.to_vec() } else { cols.iter().rev().copied().collect() };
                 for fx in order {
-                    out.push((
-                        Self::id(i),
-                        DesktopPoint { x: m.info.left + (fx * m.info.width as f32) as i32, y: m.info.top + (fy * m.info.height as f32) as i32 },
-                    ));
+                    out.push(CalibrationTarget { monitor: Self::id(i), at: at(fx, fy), validation: false });
                 }
+            }
+            // Between the grid points, never on them, so they test interpolation.
+            for (fx, fy) in [(0.24f32, 0.7f32), (0.5, 0.3), (0.76, 0.7)] {
+                out.push(CalibrationTarget { monitor: Self::id(i), at: at(fx, fy), validation: true });
             }
         }
         out

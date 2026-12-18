@@ -4,14 +4,14 @@
 //!
 //! Timing per target: 700 ms settle (target shrinks in, saccade lands, no
 //! samples) + 900 ms collect at 30 fps (~27 frames); the first target on each
-//! monitor settles 1500 ms, because reaching it takes a head turn. 24 targets
-//! (4x3 per monitor on this machine) ≈ 40 s. Advancing is time-driven, not
+//! monitor settles 1500 ms, because reaching it takes a head turn. 30 targets
+//! (4x3 training + 3 validation per monitor on this machine) ≈ 50 s. Advancing is time-driven, not
 //! frame-driven, so a dropped frame shortens a target's sample count rather
 //! than stalling the run.
 
 use std::time::Duration;
 
-use crate::gaze::{CalibrationSample, DesktopPoint, MonitorId, Observation};
+use crate::gaze::{CalibrationSample, CalibrationTarget, Observation};
 
 use super::{Mono, OverlayView};
 
@@ -35,7 +35,7 @@ pub(super) enum Progress {
 }
 
 pub(super) struct CalibrationRun {
-    targets: Vec<(MonitorId, DesktopPoint)>,
+    targets: Vec<CalibrationTarget>,
     index: usize,
     phase: Phase,
     samples: Vec<CalibrationSample>,
@@ -44,7 +44,7 @@ pub(super) struct CalibrationRun {
 }
 
 impl CalibrationRun {
-    pub fn new(targets: Vec<(MonitorId, DesktopPoint)>, now: Mono) -> Self {
+    pub fn new(targets: Vec<CalibrationTarget>, now: Mono) -> Self {
         CalibrationRun {
             targets,
             index: 0,
@@ -60,7 +60,8 @@ impl CalibrationRun {
     pub fn on_frame(&mut self, _captured: Mono, obs: &Observation) {
         if let (Phase::Collecting { .. }, Observation::Face(face)) = (self.phase, obs) {
             if !face.eyes_closed() {
-                self.samples.push(CalibrationSample { face: face.clone(), target: self.targets[self.index].1 });
+                let t = self.targets[self.index];
+                self.samples.push(CalibrationSample { face: face.clone(), target: t.at, validation: t.validation });
             }
         }
     }
@@ -79,7 +80,7 @@ impl CalibrationRun {
                     if self.index == self.targets.len() {
                         return Progress::Finished(std::mem::take(&mut self.samples));
                     }
-                    let settle = if self.targets[self.index].0 == self.targets[self.index - 1].0 { SETTLE } else { FIRST_SETTLE };
+                    let settle = if self.targets[self.index].monitor == self.targets[self.index - 1].monitor { SETTLE } else { FIRST_SETTLE };
                     self.phase = Phase::Settling { from: now, until: now.plus(settle) };
                     return Progress::Running;
                 }
@@ -133,7 +134,7 @@ impl CalibrationRun {
             Phase::Settling { from, until } => 0.5 * frac(from, until),
             Phase::Collecting { from, until } => 0.5 + 0.5 * frac(from, until),
         };
-        OverlayView::Target { at: self.targets[self.index.min(self.targets.len() - 1)].1, progress }
+        OverlayView::Target { at: self.targets[self.index.min(self.targets.len() - 1)].at, progress }
     }
 
     pub fn next_deadline(&self) -> Mono {
