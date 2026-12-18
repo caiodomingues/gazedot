@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>gazedot</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <div class="brand"><span class="mark"></span>gazedot</div>
+      <div class="chips" id="chips"></div>
+      <div class="actions">
+        <button id="btn-dot" type="button">Ponto</button>
+        <button id="btn-pause" type="button">Pausar</button>
+        <button id="btn-calibrate" type="button" class="primary">Calibrar</button>
+      </div>
+    </header>
+
+    <div class="notice" id="notice" hidden></div>
+
+    <main class="grid">
+      <section class="card preview">
+        <div class="card-head">
+          <h2>Câmera</h2>
+          <label class="toggle"><input type="checkbox" id="preview-on" checked /> prévia ao vivo</label>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="preview" width="320" height="240"></canvas>
+          <div class="placeholder" id="preview-empty">Sem imagem</div>
+        </div>
+        <dl class="facts" id="camera-facts"></dl>
+      </section>
+
+      <section class="card live">
+        <div class="card-head"><h2>Agora</h2></div>
+        <div class="now-window" id="now-window"></div>
+        <canvas id="map" width="560" height="200"></canvas>
+        <dl class="facts" id="live-facts"></dl>
+      </section>
+
+      <section class="card calib">
+        <div class="card-head"><h2>Calibração</h2></div>
+        <div id="calib-body"></div>
+      </section>
+
+      <section class="card today">
+        <div class="card-head">
+          <h2>Hoje</h2>
+          <span class="muted" id="today-day"></span>
+        </div>
+        <div class="stack" id="today-stack"></div>
+        <div class="legend" id="today-legend"></div>
+        <div class="columns">
+          <div>
+            <h3>Apps</h3>
+            <ol class="usage" id="today-apps"></ol>
+          </div>
+          <div>
+            <h3>Janelas</h3>
+            <ol class="usage" id="today-windows"></ol>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="keys" id="keys"></footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

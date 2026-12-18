@@ -45,7 +45,6 @@ pub(super) const N_LANDMARKS: usize = 478;
 
 /// BlazeFace short-range output after suppression: the best face only.
 pub(super) struct Detection {
-    pub score: f32,
     /// Box centre and side in full-frame px.
     pub cx: f32,
     pub cy: f32,
@@ -148,7 +147,7 @@ impl Nets {
         let side = v[2].max(v[3]) * size * warp.scale();
         let (rx, ry) = to_frame(v[4], v[5]);
         let (lx, ly) = to_frame(v[6], v[7]);
-        Ok(Some(Detection { score: score(best), cx, cy, size: side, right_eye: [rx, ry], left_eye: [lx, ly] }))
+        Ok(Some(Detection { cx, cy, size: side, right_eye: [rx, ry], left_eye: [lx, ly] }))
     }
 
     /// Rotated ROI warped to the 256x256 landmarker input; outputs mapped back through the warp.

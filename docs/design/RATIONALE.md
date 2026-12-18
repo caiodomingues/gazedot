@@ -244,6 +244,18 @@ The shell's modules hide Win32 entirely. The only wire-ish types that cross modu
 - A settings UI.
 - Per-word accuracy claims.
 
+### Dashboard (Tauri) and the engine boundary
+
+Added after the user asked for a UI to watch tracking and calibration. Tauri takes the main thread, so the shape changed in one place only: the loop that was the main thread is now the **engine thread**, and everything else above still holds.
+
+- **Threads.** Tauri's main thread owns the tray, the dashboard window and the process lifetime. The engine thread owns the same things the loop thread owned (control window, `RegisterHotKey`, overlay, MF callback target, `Core`, vision, store). All of those are thread-affine to the engine thread. The engine does its own `CoInitializeEx(MTA)` + `MFStartup` and sets per-monitor-v2 DPI awareness *on its thread*, so desktop pixels stay physical whatever the host manifest says. WebView2 keeps its STA on the main thread.
+- **Boundary.** UI to engine: an mpsc channel plus a `WM_APP_UI` post to wake the engine's `MsgWaitForMultipleObjectsEx`. Engine to UI: two single-slot mailboxes (`Shared.status`, `Shared.preview`) that the dashboard *pulls* (status at 5 Hz, preview at ~15 Hz, raw bytes through `tauri::ipc::Response`, no base64), plus `UiSink` callbacks for "open the dashboard", notices, and "engine stopped". The engine never blocks on the UI; the mutexes guard a single assignment each.
+- **Policy inputs.** "Dashboard open with preview" is `Event::Dashboard`, and `pacing::Inputs.preview` keeps the camera at ≥ 15 fps while it is on (except paused or camera down). The asleep tier is suppressed while previewing. Opening the dashboard is `HotkeyAction::OpenDashboard` (Ctrl+Alt+D), not a `UserAction`: it is UI, and `Core` never sees it.
+- **Single owners.** One tray (Tauri's, so the native `tray.rs` was deleted). One single-instance guard (the named mutex; no Tauri plugin). A second launch finds the engine's control window by class and posts `WM_APP_SHOW`.
+- **Lifetime.** Closing the dashboard destroys the webview (`ExitRequested` is prevented), so WebView2 memory is held only while it is open. Quit (tray, or end of session) goes to the engine first; the engine closes its open span and calls `UiSink::stopped`, which ends the Tauri loop.
+- **Crates.** Library (`gazedot`), CLI (`gazedot-cli`: bench, report, vision-check), app (`app/src-tauri`, binary `gazedot`). Tauri pulls its own `windows` crate version; nothing Win32-typed crosses the boundary (HWNDs travel as `isize`).
+- **Reads.** The dashboard's "today" view opens a read-only SQLite connection per request. The single-writer rule from synthesis is unchanged: the engine is still the only writer.
+
 ## Synthesis decision
 
 Two runners (both Opus) designed independently; a third Opus instance cross-judged them read-only.

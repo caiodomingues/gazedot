@@ -1,0 +1,21 @@
+[package]
+name = "gazedot-app"
+version = "0.1.0"
+edition = "2024"
+description = "gazedot tracker with its dashboard"
+publish = false
+
+[[bin]]
+name = "gazedot"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.6", features = [] }
+
+[dependencies]
+gazedot = { path = "../.." }
+tauri = { version = "2.11", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

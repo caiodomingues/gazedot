@@ -408,7 +408,9 @@ impl Core {
         Desired {
             overlay,
             camera,
-            wake_at: wake.into_iter().min().map(|t| t.max(now.mono)),
+            // A deadline already handled (a Tick ran at or after it) must not keep the loop awake;
+            // HOLD_TICK covers every state that still needs periodic attention.
+            wake_at: wake.into_iter().filter(|t| *t > now.mono).min(),
             escape_cancels: matches!(self.mode, Mode::Calibrating(_)),
         }
     }
@@ -631,6 +633,20 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].activity, Activity::Paused);
         assert!(spans[0].end.0 - 1_700_000_000_000 >= 30_000, "checkpoint extends the span");
+    }
+
+    #[test]
+    fn wake_at_is_always_in_the_future() {
+        let mut core = Core::new(cfg(), SessionId(1), t(0, 0));
+        let mut spans = Vec::new();
+        feed(&mut core, t(0, 0), environment(true), &chrome(), &mut spans);
+        feed(&mut core, t(1, 0), Event::CameraFailed, &chrome(), &mut spans);
+        for ms in (0..30_000).step_by(100) {
+            // Face gone but typing: present, never away; plus a camera that failed long ago.
+            feed(&mut core, t(ms, 50), Event::Frame { captured: Mono(ms), observation: Observation::NoFace }, &chrome(), &mut spans);
+            let d = core.desired();
+            assert!(d.wake_at.is_none_or(|w| w > Mono(ms)), "wake_at {:?} at {ms}", d.wake_at);
+        }
     }
 
     #[test]

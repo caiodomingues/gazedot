@@ -78,11 +78,91 @@ pub(super) fn process_usage() -> (Duration, usize) {
     }
 }
 
-/// EnumDisplayMonitors + GetMonitorInfoW (MONITORINFOEXW for the device name,
-/// rcMonitor in physical px under per-monitor DPI v2) + CreateDCW/GetDeviceCaps
-/// HORZSIZE/VERTSIZE for millimetres.
+/// Every monitor in physical pixels (the calling thread must be per-monitor
+/// DPI aware v2) with its physical size from EDID.
 pub(super) fn displays() -> Vec<DisplayInfo> {
-    todo!()
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+    use windows::core::{BOOL, PCWSTR};
+
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the Vec passed below, alive for the whole enumeration.
+        unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(m) };
+        BOOL(1)
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    let mut out = Vec::new();
+    // SAFETY: synchronous enumeration; every out-struct has its size field set.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut handles as *mut _ as isize));
+        for h in handles {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(h, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() {
+                continue;
+            }
+            let device_name = wide_to_string(&mi.szDevice);
+            let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            let device_path = if EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
+                wide_to_string(&dd.DeviceID)
+            } else {
+                String::new()
+            };
+            let (width_mm, height_mm) = edid_size_mm(&device_path).unwrap_or((0.0, 0.0));
+            let r = mi.monitorInfo.rcMonitor;
+            out.push(DisplayInfo {
+                device_name,
+                device_path,
+                left: r.left,
+                top: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+                width_mm,
+                height_mm,
+            });
+        }
+    }
+    out.sort_by_key(|d| (d.left, d.top));
+    out
+}
+
+fn wide_to_string(w: &[u16]) -> String {
+    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
+}
+
+/// `\\?\DISPLAY#GSM5B7F#5&abc&0&UID4352#{guid}` -> the EDID stored under
+/// `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\GSM5B7F\5&abc&0&UID4352\Device Parameters`.
+/// Prefers the detailed timing descriptor (mm) over the basic block (cm).
+fn edid_size_mm(device_path: &str) -> Option<(f32, f32)> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
+    use windows::core::{HSTRING, w};
+
+    let inner = device_path.strip_prefix("\\\\?\\")?;
+    let mut parts: Vec<&str> = inner.split('#').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    parts.truncate(3);
+    let key = format!("SYSTEM\\CurrentControlSet\\Enum\\{}\\Device Parameters", parts.join("\\"));
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: buffer and length describe the same allocation.
+    let ok = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(key), w!("EDID"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len))
+    };
+    if ok.is_err() || len < 128 {
+        return None;
+    }
+    let dtd_w = f32::from(u16::from(buf[66]) | (u16::from(buf[68] & 0xF0) << 4));
+    let dtd_h = f32::from(u16::from(buf[67]) | (u16::from(buf[68] & 0x0F) << 8));
+    if dtd_w > 50.0 && dtd_h > 50.0 {
+        return Some((dtd_w, dtd_h));
+    }
+    (buf[21] > 0 && buf[22] > 0).then(|| (f32::from(buf[21]) * 10.0, f32::from(buf[22]) * 10.0))
 }
 
 /// Named mutex `Local\gazedot`. Second instance: returns an error the caller
@@ -122,29 +202,52 @@ pub fn attach_parent_console() {
     }
 }
 
-/// `--stats`: one log line per minute, per presence phase, so the CPU budget
-/// can be checked for each regime separately (see RATIONALE.md).
-pub(super) struct Stats {
+/// Rolling once-a-second figures for the dashboard.
+pub(super) struct Metrics {
     window_start: Mono,
     frames: u32,
-    vision_us_total: u64,
-    vision_us_max: u32,
-    stale_discards: u32,
-    cpu_100ns_at_start: u64,
+    vision_us: u64,
+    cpu_at_start: Duration,
+    cpus: f32,
+    pub fps: f32,
+    pub vision_ms: f32,
+    pub cpu_pct: f32,
+    pub rss_mb: f32,
 }
 
-impl Stats {
-    pub fn new(now: Now) -> Self {
-        todo!()
+impl Metrics {
+    pub fn new(now: Mono) -> Self {
+        Metrics {
+            window_start: now,
+            frames: 0,
+            vision_us: 0,
+            cpu_at_start: process_usage().0,
+            cpus: std::thread::available_parallelism().map_or(1, |n| n.get()) as f32,
+            fps: 0.0,
+            vision_ms: 0.0,
+            cpu_pct: 0.0,
+            rss_mb: process_usage().1 as f32 / 1_048_576.0,
+        }
     }
 
-    pub fn frame(&mut self, now: Now) {
-        todo!()
+    pub fn frame(&mut self, vision: Duration) {
+        self.frames += 1;
+        self.vision_us += vision.as_micros() as u64;
     }
 
-    /// Every 60 s: GetProcessTimes (kernel+user delta / wall / logical CPUs = machine %),
-    /// GetProcessMemoryInfo (WorkingSetSize, PrivateUsage), fps, vision µs avg/max.
-    pub fn maybe_emit(&mut self, now: Now, phase_label: &str) {
-        todo!()
+    /// Rolls the window when a second has passed; true when the figures changed.
+    pub fn roll(&mut self, now: Mono) -> bool {
+        let elapsed = now.since(self.window_start);
+        if elapsed < Duration::from_secs(1) {
+            return false;
+        }
+        let (cpu, rss) = process_usage();
+        let secs = elapsed.as_secs_f32();
+        self.fps = self.frames as f32 / secs;
+        self.vision_ms = if self.frames > 0 { self.vision_us as f32 / self.frames as f32 / 1000.0 } else { 0.0 };
+        self.cpu_pct = (cpu - self.cpu_at_start).as_secs_f32() / secs / self.cpus * 100.0;
+        self.rss_mb = rss as f32 / 1_048_576.0;
+        *self = Metrics { window_start: now, frames: 0, vision_us: 0, cpu_at_start: cpu, ..*self };
+        true
     }
 }

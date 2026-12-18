@@ -44,7 +44,7 @@ impl<'a> Frame<'a> {
 
     /// Luma at an integer pixel (clamped to the frame).
     #[inline]
-    pub(super) fn luma(&self, x: i32, y: i32) -> u8 {
+    pub fn luma(&self, x: i32, y: i32) -> u8 {
         let x = x.clamp(0, self.width as i32 - 1) as usize;
         let y = y.clamp(0, self.height as i32 - 1) as usize;
         match self.format {

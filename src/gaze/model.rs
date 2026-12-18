@@ -108,7 +108,9 @@ impl GazeModel {
 
         // Choose λ by leave-one-target-out error; samples of one target are
         // correlated, so leave-one-sample-out would make every λ look perfect.
-        let mut best: Option<(f64, Vec<(MonitorId, f32)>, f64)> = None;
+        // (lambda, per-target LOTO errors, median error)
+        type Candidate = (f64, Vec<(MonitorId, f32)>, f64);
+        let mut best: Option<Candidate> = None;
         for lambda in LAMBDAS {
             let errors: Vec<(MonitorId, f32)> = usable
                 .iter()

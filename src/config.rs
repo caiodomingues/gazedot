@@ -12,14 +12,12 @@ use anyhow::Context;
 use crate::policy::CoreConfig;
 use crate::gaze::CameraMount;
 use crate::policy::UserAction;
-use crate::shell::{Chord, HotkeyBindings, OverlayStyle};
+use crate::shell::{Chord, HotkeyAction, HotkeyBindings, OverlayStyle};
 
 pub struct Paths {
     pub config_file: PathBuf,
     pub database: PathBuf,
     pub log_file: PathBuf,
-    /// `%LOCALAPPDATA%\gazedot\models`; filled by `scripts/fetch-models.ps1`.
-    pub models_dir: PathBuf,
 }
 
 impl Paths {
@@ -32,7 +30,6 @@ impl Paths {
             config_file: roaming.join("config.toml"),
             database: local.join("usage.sqlite3"),
             log_file: local.join("gazedot.log"),
-            models_dir: local.join("models"),
         })
     }
 }
@@ -70,9 +67,10 @@ impl Config {
         let chord = |v: Option<String>, default: &str| Chord::parse(v.as_deref().unwrap_or(default)).map_err(anyhow::Error::msg);
         let hotkeys = HotkeyBindings {
             chords: [
-                (UserAction::ToggleDot, chord(keys.toggle_dot, "Ctrl+Alt+G")?),
-                (UserAction::Calibrate, chord(keys.calibrate, "Ctrl+Alt+C")?),
-                (UserAction::TogglePause, chord(keys.pause, "Ctrl+Alt+P")?),
+                (HotkeyAction::User(UserAction::ToggleDot), chord(keys.toggle_dot, "Ctrl+Alt+G")?),
+                (HotkeyAction::User(UserAction::Calibrate), chord(keys.calibrate, "Ctrl+Alt+C")?),
+                (HotkeyAction::User(UserAction::TogglePause), chord(keys.pause, "Ctrl+Alt+P")?),
+                (HotkeyAction::OpenDashboard, chord(keys.dashboard, "Ctrl+Alt+D")?),
             ],
         };
         anyhow::ensure!(
@@ -170,6 +168,7 @@ struct RawHotkeys {
     toggle_dot: Option<String>, // default "Ctrl+Alt+G"
     calibrate: Option<String>,  // default "Ctrl+Alt+C"
     pause: Option<String>,      // default "Ctrl+Alt+P"
+    dashboard: Option<String>,  // default "Ctrl+Alt+D"
 }
 
 #[derive(serde::Deserialize, Default)]

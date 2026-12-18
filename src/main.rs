@@ -1,35 +1,11 @@
-//! gazedot: webcam gaze dot + gaze-attributed window usage log.
-//!
-//! Shape (see RATIONALE.md): a pure policy core (`policy`) fed by one owner
-//! thread (`shell`), which also runs vision inference inline. The only other
-//! thread is Media Foundation's callback thread, which does nothing but hand
-//! one sample over and wake the loop.
-//!
-//! Module ownership (each module owns one body of knowledge, not a pipeline stage):
-//! - `policy` : all policy. Pure: no I/O, no clocks, no Win32 types.
-//! - `gaze`   : gaze math. Observation types, features, the calibrated model, screen geometry. Pure.
-//! - `vision` : turning one camera frame into one `gaze::Observation` (models + ROI tracking).
-//! - `store`  : the SQLite file: schema, span upserts, calibration persistence, report queries.
-//! - `shell`  : every Win32 / Media Foundation call and the loop that drives `policy`.
+//! `gazedot-cli`: measurement and reporting tools around the tracker library.
+//! The tracker itself runs inside the dashboard app (app/src-tauri).
 
-#![windows_subsystem = "windows"]
-
-mod config;
-mod policy;
-mod gaze;
-mod report;
-mod shell;
-mod store;
-mod vision;
-
+use gazedot::{config, report, shell, store, vision};
 use std::path::PathBuf;
 
-/// Parsed command line. Kept to three verbs on purpose: the app is a
-/// background utility; everything else is a hotkey or a tray menu item.
 enum Command {
-    /// Default. Start tracking; `calibrate_now` opens calibration first.
-    Run { calibrate_now: bool, stats: bool },
-    /// Print a usage summary from the database (read-only, safe while `Run` is live: WAL).
+    /// Print a usage summary from the database (read-only, safe while the app runs: WAL).
     Report { day: Option<String>, top: usize },
     /// Measure capture cost per camera rate (and, once vision runs, per tier).
     Bench { seconds: u64 },
@@ -75,15 +51,7 @@ fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
             let input = args.get(1).filter(|a| !a.starts_with("--")).ok_or_else(|| anyhow::anyhow!("vision-check needs a .yuy2 file"))?;
             Ok(Command::VisionCheck { input: input.into(), out: value("--out")?.map(PathBuf::from) })
         }
-        _ => {
-            for a in &args {
-                anyhow::ensure!(matches!(a.as_str(), "--calibrate" | "--stats"), "unknown argument {a}");
-            }
-            Ok(Command::Run {
-                calibrate_now: args.iter().any(|a| a == "--calibrate"),
-                stats: args.iter().any(|a| a == "--stats"),
-            })
-        }
+        _ => anyhow::bail!("usage: gazedot-cli report [--day YYYY-MM-DD] [--top N] | bench [--seconds N] | vision-check FILE.yuy2 [--out FILE.ppm]"),
     }
 }
 
@@ -93,29 +61,15 @@ fn main() -> anyhow::Result<()> {
 
     match parse_args()? {
         Command::Report { day, top } => {
-            shell::attach_parent_console(); // windows subsystem: borrow the caller's console for stdout
             let store = store::Store::open_read_only(&paths.database)?;
             report::print(&store, day.as_deref(), top)
         }
         Command::Bench { seconds } => {
-            shell::attach_parent_console();
             shell::bench(&cfg, seconds)
         }
         Command::VisionCheck { input, out } => {
-            shell::attach_parent_console();
             vision::check_file(&input, out.as_deref())
-        }
-        Command::Run { calibrate_now, stats } => {
-            init_logging(&paths.log_file, stats);
-            // Second instance exits quietly: two loops would fight over the camera and the DB.
-            let _instance = shell::SingleInstance::acquire("Local\\gazedot")?;
-            shell::run(cfg, &paths, shell::RunOptions { calibrate_now, stats })
         }
     }
 }
 
-fn init_logging(_log_file: &PathBuf, _stats: bool) {
-    // TODO: tracing_subscriber fmt writer to a single file truncated at 1 MB on startup.
-    // No rolling appender: the log is for diagnosing the current run, not history.
-    todo!()
-}

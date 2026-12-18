@@ -2,7 +2,7 @@
 //!
 //! The control window is a hidden *top-level* window (not message-only):
 //! message-only windows do not receive broadcasts such as WM_DISPLAYCHANGE
-//! and WM_POWERBROADCAST. It receives: WM_HOTKEY, tray callbacks,
+//! and WM_POWERBROADCAST. It receives: WM_HOTKEY, UI wake-ups,
 //! WM_WTSSESSION_CHANGE, WM_POWERBROADCAST (suspend/resume and
 //! GUID_CONSOLE_DISPLAY_STATE), WM_DISPLAYCHANGE, WM_APP_FRAME,
 //! WM_QUERYENDSESSION / WM_ENDSESSION.
@@ -28,7 +28,11 @@ use super::ShellMsg;
 use crate::policy::PauseReason;
 
 pub(super) const WM_APP_FRAME: u32 = WM_APP + 1; // lparam = Box<camera::Delivery> raw pointer
-pub(super) const WM_APP_TRAY: u32 = WM_APP + 2;
+/// A `UiCommand` is waiting in the engine's channel.
+pub(super) const WM_APP_UI: u32 = WM_APP + 2;
+/// Posted by a second instance: show the dashboard of the running one.
+pub const WM_APP_SHOW: u32 = WM_APP + 3;
+pub const CONTROL_CLASS: windows::core::PCWSTR = w!("gazedot.control");
 
 const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
@@ -39,10 +43,12 @@ pub(super) enum Urgent {
     EndSession,
 }
 
+type UrgentHandler = Box<dyn FnMut(&Urgent) -> bool>;
+
 thread_local! {
     static INBOX: RefCell<VecDeque<ShellMsg>> = const { RefCell::new(VecDeque::new()) };
     /// Returns false when it could not handle the message now (then it is queued).
-    static URGENT: RefCell<Option<Box<dyn FnMut(&Urgent) -> bool>>> = const { RefCell::new(None) };
+    static URGENT: RefCell<Option<UrgentHandler>> = const { RefCell::new(None) };
 }
 
 pub(super) struct ControlWindow {
@@ -78,6 +84,18 @@ impl ControlWindow {
                 None,
             )?;
             Ok(ControlWindow { hwnd })
+        }
+    }
+
+    /// Session lock/unlock and console display on/off arrive as window messages only after this.
+    pub fn register_notifications(&self) {
+        use windows::Win32::System::Power::RegisterPowerSettingNotification;
+        use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
+        use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
+        // SAFETY: registrations live as long as the window; Windows drops them when it is destroyed.
+        unsafe {
+            let _ = WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION);
+            let _ = RegisterPowerSettingNotification(windows::Win32::Foundation::HANDLE(self.hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         }
     }
 
@@ -143,8 +161,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             enqueue(ShellMsg::Frame(*d));
         }
         WM_HOTKEY => enqueue(ShellMsg::Hotkey(wparam.0 as i32)),
-        WM_APP_TRAY => enqueue(ShellMsg::Tray(lparam.0 as u32 & 0xFFFF)),
-        WM_COMMAND => enqueue(ShellMsg::Menu(wparam.0 as u32 & 0xFFFF)),
+        WM_APP_UI => enqueue(ShellMsg::Ui),
+        WM_APP_SHOW => enqueue(ShellMsg::ShowDashboard),
         WM_WTSSESSION_CHANGE => match wparam.0 {
             WTS_SESSION_LOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, true)),
             WTS_SESSION_UNLOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, false)),
