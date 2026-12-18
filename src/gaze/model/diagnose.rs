@@ -96,7 +96,8 @@ pub fn report(set: &CalibrationSet, against: Option<&CalibrationSet>, layout: &S
             let q = m.quality;
             let source = if q.validated { "validation targets" } else { "leave-one-target-out" };
             let radii: Vec<String> = m.radii().iter().map(|(mon, r)| format!("mon {} {r} px", mon.0 + 1)).collect();
-            let _ = writeln!(out, "fit: median {:.1}° p90 {:.1}° on {source}, {} target(s) dropped, radius {}", q.median_error_deg, q.p90_error_deg, q.dropped_targets, radii.join(", "));
+            let dropped: Vec<String> = m.dropped_at.iter().map(|p| format!("({},{})", p.x, p.y)).collect();
+            let _ = writeln!(out, "fit: median {:.1}° p90 {:.1}° on {source}, dropped [{}], radius {}", q.median_error_deg, q.p90_error_deg, dropped.join(" "), radii.join(", "));
         }
         Err(e) => {
             let _ = writeln!(out, "fit: {e}");
@@ -108,11 +109,11 @@ pub fn report(set: &CalibrationSet, against: Option<&CalibrationSet>, layout: &S
     let in_sample: TargetErrors =
         targets.iter().filter_map(|t| Some((p[t[0]].monitor, model.signed_error(t, &p, layout)?))).collect();
     summarize(&mut out, "in-sample", &in_sample);
-    if let Some(other) = against {
+    if let (Some(other), Ok(shipped)) = (against, GazeModel::fit(set, layout)) {
         let q = prepare(other, layout);
-        let scored: TargetErrors =
-            group_targets(&q).iter().filter_map(|t| Some((q[t[0]].monitor, model.signed_error(t, &q, layout)?))).collect();
-        summarize(&mut out, "fit here, scored on --against", &scored);
+        let groups = group_targets(&q);
+        let raw: TargetErrors = groups.iter().filter_map(|t| Some((q[t[0]].monitor, shipped.signed_error(t, &q, layout)?))).collect();
+        summarize(&mut out, "shipped fit on --against", &raw);
     }
     out
 }
@@ -147,6 +148,6 @@ mod tests {
             line.split("median").nth(1).unwrap().trim().split('°').next().unwrap().trim().parse().unwrap()
         };
         assert!(median("leave-one-target-out") < 1.5, "{r}");
-        assert!(median("fit here, scored on --against") < 1.5, "{r}");
+        assert!(median("shipped fit on --against") < 1.5, "{r}");
     }
 }

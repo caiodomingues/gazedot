@@ -95,6 +95,8 @@ pub struct GazeModel {
     /// Per-monitor leave-one-target-out median error in px: the window probe's vote radius.
     radius_px: Vec<(MonitorId, u16)>,
     pub quality: FitQuality,
+    /// Training targets the outlier pass removed, for diagnostics.
+    dropped_at: Vec<DesktopPoint>,
 }
 
 /// A ray that lands this far outside every monitor is off-screen.
@@ -149,10 +151,11 @@ impl GazeModel {
             worst.sort_by(|a, b| errs[*b].total_cmp(&errs[*a]));
             worst.truncate(MAX_DROPPED_TARGETS.min(train_targets.len() - MIN_TARGETS));
             worst.sort_unstable_by(|a, b| b.cmp(a));
+            let mut at = Vec::new();
             for &i in &worst {
-                train_targets.remove(i);
+                at.push(prepared[train_targets.remove(i)[0]].target);
             }
-            worst.len()
+            at
         };
         let train: Vec<usize> = train_targets.iter().flat_map(|t| t.iter().copied()).collect();
 
@@ -178,11 +181,11 @@ impl GazeModel {
         let (lambda, loto_errors, _) = best.ok_or_else(too_few)?;
 
         let validated = validation.len() >= MIN_VALIDATION_TARGETS;
-        let errors = if validated {
+        let errors: Vec<(MonitorId, f32)> = if validated {
             let model = fit_once(&prepared, &train, lambda, layout).ok_or_else(too_few)?;
             validation.iter().filter_map(|t| Some((prepared[t[0]].monitor, target_error(&model, t)?))).collect()
         } else {
-            loto_errors
+            loto_errors.clone()
         };
         // Once measured, the validation samples also train the final model.
         let all: Vec<usize> = train.iter().copied().chain(validation.iter().flat_map(|t| t.iter().copied())).collect();
@@ -194,19 +197,23 @@ impl GazeModel {
             median_error_deg: degs[degs.len() / 2],
             p90_error_deg: degs[(degs.len() * 9 / 10).min(degs.len() - 1)],
             validated,
-            dropped_targets: dropped as u8,
+            dropped_targets: dropped.len() as u8,
         };
         if quality.median_error_deg > MAX_MEDIAN_ERROR_DEG {
             return Err(FitError::TooInaccurate(quality.median_error_deg));
         }
+        // Validation targets sit inside the grid, where the fit interpolates;
+        // leave-one-out includes the edges. The radius takes the worse of the two.
+        let per_monitor = |errs: &[(MonitorId, f32)], m: MonitorId| median(errs.iter().filter(|e| e.0 == m).map(|e| e.1).collect());
         model.radius_px = layout
             .monitor_ids()
             .map(|m| {
-                let px = median(errors.iter().filter(|e| e.0 == m).map(|e| e.1).collect()).unwrap_or(150.0);
-                (m, px.clamp(30.0, 400.0) as u16)
+                let px = per_monitor(&errors, m).into_iter().chain(per_monitor(&loto_errors, m)).fold(f32::NAN, f32::max);
+                (m, if px.is_nan() { 150 } else { px.clamp(30.0, 400.0) as u16 })
             })
             .collect();
         model.quality = quality;
+        model.dropped_at = dropped;
         Ok(model)
     }
 
@@ -367,6 +374,7 @@ fn fit_once(p: &[Prepared], train: &[usize], lambda: f64, layout: &ScreenLayout)
         weights: [w0.into(), w1.into()],
         residual: Vec::new(),
         radius_px: Vec::new(),
+        dropped_at: Vec::new(),
         quality: FitQuality { median_error_deg: 0.0, p90_error_deg: 0.0, validated: false, dropped_targets: 0 },
     };
 
