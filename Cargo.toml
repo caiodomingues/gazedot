@@ -1,0 +1,63 @@
+[package]
+name = "gazedot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Webcam gaze dot overlay and gaze-based window usage log (Windows 11)"
+publish = false
+
+[dependencies]
+# Win32 + Media Foundation. One crate for every OS call; features are the exact
+# API surface the shell touches, so a new Win32 dependency shows up in review.
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",                  # DWMWA_CLOAKED in the window probe
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Console",                # AttachConsole for `gazedot report`
+    "Win32_System_Performance",            # QueryPerformanceCounter
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",          # WTSRegisterSessionNotification (lock/unlock)
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",     # RegisterHotKey, GetLastInputInfo
+    "Win32_UI_Shell",                      # Shell_NotifyIconW (tray)
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101"                      # #[implement] for IMFSourceReaderCallback
+
+# ONNX Runtime, CPU execution provider only. `download-binaries` links the
+# prebuilt static library, so the old onnxruntime.dll Windows ships in System32
+# is never loaded by accident. No `cuda`/`directml` features: CPU is the baseline and the budget
+# math says it fits (see RATIONALE.md, "Budget arithmetic").
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"] }
+ndarray = { version = "0.17", default-features = false, features = ["std"] }
+
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Small dense linear algebra for the ridge fit (≤ 32x32 normal equations) and
+# the 3x3 head-pose Procrustes SVD. No BLAS.
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"   # calibration samples column; human-inspectable with the sqlite3 CLI
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+dirs = "7"
+sha2 = "0.11"   # fingerprint the landmark model file
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+# Core tests are table-driven over synthetic event streams; nothing else needed.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"      # the shell installs no unwinding boundaries; a panic should end the process, and spans are already checkpointed
+strip = "symbols"
+opt-level = 3
