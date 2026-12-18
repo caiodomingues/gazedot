@@ -8,10 +8,12 @@
 //! never steals focus. `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
 //! keeps it out of screenshots and screen shares.
 //!
-//! Cost model: per frame, one `UpdateLayeredWindow` call with `hdcSrc = NULL`
-//! (position + constant alpha only, no pixels uploaded). Pixels are rendered
-//! and uploaded only when the sprite changes (lens radius step, target
-//! progress, DPI of the monitor under the sprite).
+//! Cost model: while the gaze rests, one `UpdateLayeredWindow` call per frame
+//! with `hdcSrc = NULL` (position + constant alpha only, no pixels uploaded);
+//! pixels are rendered only when the sprite changes (lens radius step, target
+//! progress, DPI). After a gaze shift the lens trails a liquid tail that is
+//! re-rendered every frame until it has drained back into the circle, about
+//! 0.3 s.
 
 use std::time::Instant;
 
@@ -42,10 +44,18 @@ enum SpriteKey {
     Target { dpi: u32, progress_step: u8 },
 }
 
-/// Largest sprite edge: the widest lens plus its shadow. The DIB is
-/// allocated once at this size (~1.5 MB).
-const SURFACE: i32 = crate::policy::LENS_RADIUS_PX.1 as i32 * 2 + 24;
+/// Largest sprite edge: the widest lens with its longest tail and shadow.
+/// The DIB is allocated once at this size (~4 MB).
+const SURFACE: i32 = (crate::policy::LENS_RADIUS_PX.1 as f32 * (2.0 + TAIL_MAX_RADII)) as i32 + 48;
 const LENS_STEP: u16 = 10;
+/// Time constant of the tail chasing the lens, seconds.
+const TAIL_TAU_S: f32 = 0.09;
+/// The tail never stretches further than this many radii behind the lens.
+const TAIL_MAX_RADII: f32 = 1.2;
+/// Below this tail length, in radii, the lens is drawn as the cached circle.
+/// Reading saccades and filter drift stay under it, so the per-frame render
+/// (a few ms for the largest lens) runs only after real gaze shifts.
+const TAIL_SETTLED_RADII: f32 = 0.12;
 const TARGET_RADIUS: f32 = 22.0;
 
 pub(super) struct Overlay {
@@ -54,6 +64,8 @@ pub(super) struct Overlay {
     /// What is on screen now; `show` diffs against it.
     shown: OverlayView,
     sprite: Option<(SpriteKey, i32)>,
+    /// Where the lens tail is, and when it last moved.
+    tail: Option<([f32; 2], Instant)>,
     surface: Surface,
     last_topmost_assert: Instant,
 }
@@ -116,6 +128,7 @@ impl Overlay {
                 style,
                 shown: OverlayView::Hidden,
                 sprite: None,
+                tail: None,
                 surface: Surface { dc, bitmap, old, bits: bits.cast() },
                 last_topmost_assert: Instant::now(),
             })
@@ -124,8 +137,18 @@ impl Overlay {
 
     /// Idempotent: same view => no calls.
     pub fn show(&mut self, view: &OverlayView) {
-        if *view == self.shown {
+        if *view == self.shown && self.tail_settled() {
             return;
+        }
+        if !matches!(view, OverlayView::Dot { .. }) {
+            self.tail = None;
+        }
+        if let OverlayView::Dot { at, radius_px, alpha } = *view {
+            if let Some((top_left, size)) = self.render_tail(at, f32::from(radius_px), dpi_at(at)) {
+                self.present(top_left, size, true, alpha * self.style.dot_opacity);
+                self.shown = view.clone();
+                return;
+            }
         }
         let (at, key, alpha) = match *view {
             OverlayView::Hidden => {
@@ -151,14 +174,67 @@ impl Overlay {
                 (size, true)
             }
         };
+        self.present(POINT { x: at.x - size / 2, y: at.y - size / 2 }, (size, size), fresh, alpha);
+        self.shown = view.clone();
+    }
+
+    fn tail_settled(&self) -> bool {
+        match (&self.tail, &self.shown) {
+            (Some((t, _)), OverlayView::Dot { at, radius_px, .. }) => {
+                (t[0] - at.x as f32).hypot(t[1] - at.y as f32) < f32::from(*radius_px) * TAIL_SETTLED_RADII
+            }
+            _ => true,
+        }
+    }
+
+    /// Advances the tail toward `at`. While it lags visibly behind, renders
+    /// the stretched lens and returns its window origin and size; once it
+    /// has caught up, returns None and the cached circle is used.
+    fn render_tail(&mut self, at: DesktopPoint, radius: f32, dpi: u32) -> Option<(POINT, (i32, i32))> {
+        let head = [at.x as f32, at.y as f32];
+        let now = Instant::now();
+        let mut tail = match self.tail {
+            Some((t, last)) => {
+                let k = 1.0 - (-now.duration_since(last).as_secs_f32() / TAIL_TAU_S).exp();
+                [t[0] + (head[0] - t[0]) * k, t[1] + (head[1] - t[1]) * k]
+            }
+            None => head,
+        };
+        let (dx, dy) = (tail[0] - head[0], tail[1] - head[1]);
+        let len = dx.hypot(dy);
+        let max = radius * TAIL_MAX_RADII;
+        if len > max {
+            tail = [head[0] + dx * max / len, head[1] + dy * max / len];
+        }
+        if len.min(max) < radius * TAIL_SETTLED_RADII {
+            self.tail = Some((head, now));
+            return None;
+        }
+        self.tail = Some((tail, now));
+        let scale = dpi as f32 / 96.0;
+        let pad = (LENS_PAD * scale).ceil();
+        let x0 = (head[0].min(tail[0]) - radius - pad).floor();
+        let y0 = (head[1].min(tail[1]) - radius - pad).floor();
+        let w = ((head[0].max(tail[0]) + radius + pad).ceil() - x0) as i32;
+        let h = ((head[1].max(tail[1]) + radius + pad).ceil() - y0) as i32;
+        let (w, h) = (w.min(SURFACE), h.min(SURFACE));
+        // SAFETY: `bits` covers SURFACE*SURFACE u32s for the life of the DIB.
+        let px = unsafe { std::slice::from_raw_parts_mut(self.surface.bits, (SURFACE * SURFACE) as usize) };
+        px.fill(0);
+        lens(px, (w, h), [head[0] - x0, head[1] - y0], [tail[0] - x0, tail[1] - y0], radius, scale);
+        self.sprite = None;
+        Some((POINT { x: x0 as i32, y: y0 as i32 }, (w, h)))
+    }
+
+    /// One `UpdateLayeredWindow`; uploads the surface's top-left `size` only when `fresh`.
+    fn present(&mut self, top_left: POINT, size: (i32, i32), fresh: bool, alpha: f32) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let top_left = POINT { x: at.x - size / 2, y: at.y - size / 2 };
-        let sz = SIZE { cx: size, cy: size };
+        let sz = SIZE { cx: size.0, cy: size.1 };
         let src = POINT { x: 0, y: 0 };
         // SAFETY: own window; the surface DC holds the sprite in its top-left `size` square.
         unsafe {
@@ -174,7 +250,6 @@ impl Overlay {
                 self.last_topmost_assert = Instant::now();
             }
         }
-        self.shown = view.clone();
     }
 
     /// Draws the sprite into the surface; returns its edge in px.
@@ -183,7 +258,13 @@ impl Overlay {
         let px = unsafe { std::slice::from_raw_parts_mut(self.surface.bits, (SURFACE * SURFACE) as usize) };
         px.fill(0);
         match key {
-            SpriteKey::Lens { radius_step, dpi } => lens(px, f32::from(radius_step * LENS_STEP), dpi as f32 / 96.0),
+            SpriteKey::Lens { radius_step, dpi } => {
+                let (radius, scale) = (f32::from(radius_step * LENS_STEP), dpi as f32 / 96.0);
+                let size = ((radius + LENS_PAD * scale) * 2.0).ceil().min(SURFACE as f32) as i32;
+                let c = size as f32 / 2.0;
+                lens(px, (size, size), [c, c], [c, c], radius, scale);
+                size
+            }
             SpriteKey::Target { dpi, progress_step } => target(px, f32::from(progress_step) / 31.0, dpi as f32 / 96.0, self.style.dot_rgb),
         }
     }
@@ -198,41 +279,63 @@ fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
     }
 }
 
-/// A glass lens reduced to its edge: the interior is clear except for a
-/// faint thickening in the outer fifth, then a thin rim lit toward the
-/// top-left and a hairline shadow outside, so it reads on light and dark
-/// backgrounds without veiling the content it surrounds.
-fn lens(px: &mut [u32], radius: f32, scale: f32) -> i32 {
-    let shadow = 10.0 * scale;
-    let size = ((radius + shadow) * 2.0).ceil().min(SURFACE as f32) as i32;
-    let c = size as f32 / 2.0;
-    let rim = 1.4 * scale;
-    let feather = 2.5 * scale;
-    for y in 0..size {
-        for x in 0..size {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let d = (dx * dx + dy * dy).sqrt();
-            let t = (d / radius).min(1.0);
-            let inside = ((radius - d) / feather).clamp(0.0, 1.0);
-            // Veil: clear until 80% of the radius, at most 6% at the edge.
-            let veil = 0.06 * ((t - 0.8) / 0.2).max(0.0).powi(2) * inside;
-            // Rim, brighter where it faces the top-left light.
-            let light = 0.5 + 0.5 * ((-dx - dy) / (d.max(1.0) * std::f32::consts::SQRT_2));
-            let rim_a = coverage(rim - (d - radius + rim).abs()) * (0.12 + 0.28 * light);
-            // Inner glow just inside the rim, like light caught in the glass edge.
-            let glow = (-((radius - d) / (4.0 * scale)).max(0.0)).exp() * 0.05 * inside;
-            let white = (veil + rim_a + glow).min(1.0);
-            if white > 0.0 && d <= radius + rim {
-                put(px, x, y, [255.0, 255.0, 255.0], white);
-            } else if d > radius {
-                // A dark hairline hugging the rim, then a soft falloff.
-                let hairline = coverage(1.0 * scale - (d - radius - rim - 0.6 * scale).abs()) * 0.16;
-                let fall = 1.0 - ((d - radius) / shadow).clamp(0.0, 1.0);
-                put(px, x, y, [0.0, 0.0, 0.0], hairline.max(0.08 * fall * fall));
+/// Shadow reach outside the lens, px at 100% scale.
+const LENS_PAD: f32 = 12.0;
+
+/// A glass lens: a translucent fill that thickens toward the edge, a rim lit
+/// toward the top-left, and a soft dark shadow outside so it reads on light
+/// and dark backgrounds. With a tail it becomes a teardrop: the lens circle
+/// at `head` joined by tangent lines to a smaller circle at `tail`, so a gaze
+/// shift leaves one continuous liquid stroke that drains back into the lens.
+/// Strengths are drawn full; `OverlayStyle::dot_opacity` scales the whole window.
+fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius: f32, scale: f32) {
+    let (ax, ay) = (tail[0] - head[0], tail[1] - head[1]);
+    let h = ax.hypot(ay);
+    let (ux, uy) = if h > 1e-3 { (ax / h, ay / h) } else { (0.0, 1.0) };
+    // Tail radius shrinks with length; r1 - r2 < h keeps the shape convex.
+    let r2 = radius - (0.55 * radius).min(0.6 * h);
+    let rim = 1.6 * scale;
+    let feather = 1.5 * scale;
+    let shadow = LENS_PAD * scale;
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (px_, py_) = (x as f32 + 0.5 - head[0], y as f32 + 0.5 - head[1]);
+            // Into the shape's frame: v along head->tail, u across it.
+            let (u, v) = ((px_ * uy - py_ * ux).abs(), px_ * ux + py_ * uy);
+            let d = uneven_capsule(u, v, radius, r2, h);
+            let (gx, gy) = (px_, py_);
+            let light = 0.5 + 0.5 * ((-gx - gy) / (gx.hypot(gy).max(1.0) * std::f32::consts::SQRT_2));
+            if d <= 0.0 {
+                let depth = -d;
+                let inside = (depth / feather).clamp(0.0, 1.0);
+                let fill = (0.22 + 0.33 * (-depth / (radius * 0.35)).exp()) * inside;
+                let rim_a = coverage(rim - (depth - rim).abs()) * (0.45 + 0.5 * light);
+                put(px, x, y, [255.0; 3], (fill + rim_a).min(1.0));
+            } else {
+                let hairline = coverage(1.0 * scale - (d - 0.6 * scale).abs()) * 0.45;
+                let fall = 1.0 - (d / shadow).clamp(0.0, 1.0);
+                put(px, x, y, [0.0; 3], hairline.max(0.35 * fall * fall));
             }
         }
     }
-    size
+}
+
+/// Signed distance to two circles (radius `r1` at the origin, `r2` at
+/// distance `h` along +v) joined by their outer tangents; `u` is |across|.
+fn uneven_capsule(u: f32, v: f32, r1: f32, r2: f32, h: f32) -> f32 {
+    if h < 1e-3 {
+        return u.hypot(v) - r1;
+    }
+    let b = (r1 - r2) / h;
+    let a = (1.0 - b * b).max(0.0).sqrt();
+    let k = -b * u + a * v;
+    if k < 0.0 {
+        u.hypot(v) - r1
+    } else if k > a * h {
+        u.hypot(v - h) - r2
+    } else {
+        a * u + b * v - r1
+    }
 }
 
 /// A ring shrinking toward a fixed centre point: the eye follows the ring

@@ -81,7 +81,7 @@ impl Config {
             "two hotkeys use the same chord"
         );
 
-        let opacity = dot.opacity.unwrap_or(1.0);
+        let opacity = dot.opacity.unwrap_or(0.25);
         anyhow::ensure!((0.05..=1.0).contains(&opacity), "dot.opacity must be within 0.05..=1.0");
         let overlay = OverlayStyle { dot_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
 
@@ -176,7 +176,7 @@ struct RawHotkeys {
 #[serde(deny_unknown_fields)]
 struct RawDot {
     color: Option<String>,    // default "#ff3b30"
-    opacity: Option<f32>, // default 1.0, scales the gaze lens
+    opacity: Option<f32>, // default 0.25, scales the gaze lens
     visible_on_start: Option<bool>, // default false
 }
 
