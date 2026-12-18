@@ -198,10 +198,10 @@ fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
     }
 }
 
-/// A frosted lens: a faint veil that thickens toward the edge, a thin bright
-/// rim with a highlight toward the top-left, and a soft shadow outside so it
-/// reads on light and dark backgrounds alike. The centre stays nearly clear
-/// so the text under it remains readable.
+/// A glass lens reduced to its edge: the interior is clear except for a
+/// faint thickening in the outer fifth, then a thin rim lit toward the
+/// top-left and a hairline shadow outside, so it reads on light and dark
+/// backgrounds without veiling the content it surrounds.
 fn lens(px: &mut [u32], radius: f32, scale: f32) -> i32 {
     let shadow = 10.0 * scale;
     let size = ((radius + shadow) * 2.0).ceil().min(SURFACE as f32) as i32;
@@ -214,21 +214,21 @@ fn lens(px: &mut [u32], radius: f32, scale: f32) -> i32 {
             let d = (dx * dx + dy * dy).sqrt();
             let t = (d / radius).min(1.0);
             let inside = ((radius - d) / feather).clamp(0.0, 1.0);
-            // Veil: 4% at the centre, rising to 20% at the edge.
-            let veil = (0.04 + 0.16 * t.powi(3)) * inside;
+            // Veil: clear until 80% of the radius, at most 6% at the edge.
+            let veil = 0.06 * ((t - 0.8) / 0.2).max(0.0).powi(2) * inside;
             // Rim, brighter where it faces the top-left light.
             let light = 0.5 + 0.5 * ((-dx - dy) / (d.max(1.0) * std::f32::consts::SQRT_2));
-            let rim_a = coverage(rim - (d - radius + rim).abs()) * (0.25 + 0.45 * light);
+            let rim_a = coverage(rim - (d - radius + rim).abs()) * (0.12 + 0.28 * light);
             // Inner glow just inside the rim, like light caught in the glass edge.
-            let glow = (-((radius - d) / (6.0 * scale)).max(0.0)).exp() * 0.10 * inside;
+            let glow = (-((radius - d) / (4.0 * scale)).max(0.0)).exp() * 0.05 * inside;
             let white = (veil + rim_a + glow).min(1.0);
             if white > 0.0 && d <= radius + rim {
                 put(px, x, y, [255.0, 255.0, 255.0], white);
             } else if d > radius {
                 // A dark hairline hugging the rim, then a soft falloff.
-                let hairline = coverage(1.2 * scale - (d - radius - rim - 0.8 * scale).abs()) * 0.30;
+                let hairline = coverage(1.0 * scale - (d - radius - rim - 0.6 * scale).abs()) * 0.16;
                 let fall = 1.0 - ((d - radius) / shadow).clamp(0.0, 1.0);
-                put(px, x, y, [0.0, 0.0, 0.0], hairline.max(0.22 * fall * fall));
+                put(px, x, y, [0.0, 0.0, 0.0], hairline.max(0.08 * fall * fall));
             }
         }
     }
