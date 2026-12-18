@@ -55,7 +55,10 @@ pub struct EyeObservation {
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct HeadPose {
     /// Columns are the head's x (user's right-to-left eye line), y (down the
-    /// face) and z (into the head) axes in camera coordinates: `R * v_head = v_cam`.
+    /// face) and z (into the head) axes, relative to the line of sight from
+    /// the lens to `eye_mid_mm`, not to the optical axis: the landmarker sees
+    /// a face crop, so a face off to one side looking straight at the lens
+    /// reads as frontal. `to_camera`/`to_head` add the line of sight back.
     /// Frame-to-frame consistent, not anatomically absolute.
     pub rotation: [[f32; 3]; 3],
     /// Image-plane angle of the eye line, radians; removes roll from eye features.
@@ -79,21 +82,74 @@ pub const CLOSED_OPENNESS: f32 = 0.12;
 impl HeadPose {
     /// Rotates a head-frame direction into the camera frame.
     pub fn to_camera(&self, v: [f32; 3]) -> [f32; 3] {
-        let r = &self.rotation;
-        [
-            r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
-            r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
-            r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
-        ]
+        mul(&self.camera_rotation(), v)
     }
 
-    /// Rotates a camera-frame direction into the head frame (Rᵀ).
+    /// Rotates a camera-frame direction into the head frame.
     pub fn to_head(&self, v: [f32; 3]) -> [f32; 3] {
-        let r = &self.rotation;
-        [
-            r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2],
-            r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2],
-            r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2],
-        ]
+        mul(&transpose(&self.camera_rotation()), v)
+    }
+
+    /// `rotation` composed with the rotation taking the optical axis (+z) onto
+    /// the line of sight to the eyes.
+    fn camera_rotation(&self) -> [[f32; 3]; 3] {
+        let e = self.eye_mid_mm;
+        let n = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+        if n < 1.0 {
+            return self.rotation;
+        }
+        let d = [e[0] / n, e[1] / n, e[2] / n];
+        // Rodrigues about z x d; |z x d| = sin(angle), z . d = cos(angle).
+        let (kx, ky) = (-d[1], d[0]);
+        let (sin, cos) = ((kx * kx + ky * ky).sqrt(), d[2]);
+        if sin < 1e-6 {
+            return self.rotation;
+        }
+        let (kx, ky) = (kx / sin, ky / sin);
+        let k = [[0.0, 0.0, ky], [0.0, 0.0, -kx], [-ky, kx, 0.0]];
+        let mut los = [[0.0f32; 3]; 3];
+        for (i, row) in los.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                let kk: f32 = (0..3).map(|m| k[i][m] * k[m][j]).sum();
+                *cell = f32::from(u8::from(i == j)) + sin * k[i][j] + (1.0 - cos) * kk;
+            }
+        }
+        let mut out = [[0.0f32; 3]; 3];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = (0..3).map(|m| los[i][m] * self.rotation[m][j]).sum();
+            }
+        }
+        out
+    }
+}
+
+fn mul(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+fn transpose(r: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeadPose;
+
+    #[test]
+    fn line_of_sight_maps_the_optical_axis_onto_the_eyes() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let head = HeadPose { rotation: identity, roll: 0.0, eye_mid_mm: [120.0, -60.0, 500.0] };
+        let z = head.to_camera([0.0, 0.0, 1.0]);
+        let n = (120.0f32 * 120.0 + 60.0 * 60.0 + 500.0 * 500.0).sqrt();
+        for (got, want) in z.iter().zip([120.0 / n, -60.0 / n, 500.0 / n]) {
+            assert!((got - want).abs() < 1e-5, "{z:?}");
+        }
+        let back = head.to_head(z);
+        assert!((back[2] - 1.0).abs() < 1e-5 && back[0].abs() < 1e-5, "{back:?}");
     }
 }

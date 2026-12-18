@@ -26,9 +26,12 @@ impl OneEuro2 {
         Self { min_cutoff_hz, beta, d_cutoff_hz, state: None }
     }
 
-    /// Tuned for webcam gaze at 10-30 Hz.
+    /// Tuned for webcam gaze at 10-30 Hz. Speed is in px/s, and per-frame
+    /// landmark noise alone moves the raw point 30-80 px, i.e. over 1000 px/s
+    /// at 30 fps: beta must stay small enough that noise does not open the
+    /// cutoff, while a saccade (tens of thousands of px/s) still does.
     pub fn for_gaze() -> Self {
-        Self::new(0.8, 0.004, 1.0)
+        Self::new(0.2, 0.0003, 1.0)
     }
 
     pub fn filter(&mut self, p: DesktopPoint, t_ms: u64) -> DesktopPoint {
@@ -75,5 +78,40 @@ mod tests {
         assert!(p.x > 100 && p.x < 140);
         let p = f.filter(DesktopPoint { x: 900, y: 500 }, 2000);
         assert_eq!(p, DesktopPoint { x: 900, y: 500 });
+    }
+
+    /// Roughly gaussian noise with the given sd, deterministic.
+    fn noise(seed: &mut u32, sd: f32) -> f32 {
+        let mut acc = 0.0;
+        for _ in 0..12 {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            acc += (*seed >> 8) as f32 / (1u32 << 24) as f32;
+        }
+        (acc - 6.0) * sd
+    }
+
+    #[test]
+    fn steady_gaze_with_landmark_noise_holds_still_and_saccades_land_fast() {
+        let mut f = OneEuro2::for_gaze();
+        let mut seed = 7;
+        let mut xs = Vec::new();
+        for k in 0..300u64 {
+            let p = f.filter(DesktopPoint { x: (1000.0 + noise(&mut seed, 40.0)) as i32, y: (500.0 + noise(&mut seed, 40.0)) as i32 }, k * 33);
+            if k >= 60 {
+                xs.push(p.x as f32);
+            }
+        }
+        let m = xs.iter().sum::<f32>() / xs.len() as f32;
+        let sd = (xs.iter().map(|x| (x - m).powi(2)).sum::<f32>() / xs.len() as f32).sqrt();
+        assert!(sd < 8.0, "dot sd {sd:.1} px");
+
+        let mut landed = None;
+        for k in 300..330u64 {
+            let p = f.filter(DesktopPoint { x: (2000.0 + noise(&mut seed, 40.0)) as i32, y: 500 }, k * 33);
+            if landed.is_none() && p.x > 1900 {
+                landed = Some(k - 300);
+            }
+        }
+        assert!(landed.is_some_and(|n| n <= 6), "saccade landed after {landed:?} frames");
     }
 }
