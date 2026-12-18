@@ -30,9 +30,9 @@ use std::path::Path;
 use crate::config::Config;
 use crate::policy::{Core, Effect, Event, Mono, Now, SessionId};
 
-pub use hotkeys::HotkeyBindings;
+pub use hotkeys::{Chord, HotkeyBindings};
 pub use overlay::OverlayStyle;
-pub use system::{attach_parent_console, SingleInstance};
+pub use system::{SingleInstance, attach_parent_console};
 
 pub struct RunOptions {
     pub calibrate_now: bool,
@@ -46,6 +46,10 @@ pub(crate) enum ShellMsg {
     Frame(camera::Delivery),
     /// WM_HOTKEY id; mapped to an action by `Hotkeys::action_for`, which owns the id table.
     Hotkey(i32),
+    /// Tray icon callback (mouse message in the low word of lparam).
+    Tray(u32),
+    /// WM_COMMAND id from the tray menu.
+    Menu(u32),
     User(crate::policy::UserAction),
     Pause(crate::policy::PauseReason, bool),
     DisplaysChanged,
@@ -194,4 +198,71 @@ impl Drop for App {
     fn drop(&mut self) {
         // TODO: self.camera.reconcile(&CameraDemand::Off); let _ = self.store.end_session(self.session, self.clock.now().wall);
     }
+}
+
+/// `gazedot bench`: streams the camera at each native rate for `seconds`,
+/// printing delivered fps, process CPU (share of the whole machine) and
+/// working set. Frames are locked and released but not processed: this is the
+/// capture floor every tier pays.
+pub fn bench(cfg: &Config, seconds: u64) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+    }
+    let control = control::ControlWindow::create()?;
+    let mut camera = camera::Camera::new(control.hwnd(), cfg.camera_name.as_deref());
+    let Some(device) = camera.device() else { anyhow::bail!("no camera found") };
+    println!("camera: {}", device.identity());
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+
+    for fps in [30u32, 10, 5] {
+        camera.reconcile(&crate::policy::CameraDemand::Stream { fps, process_every: 1 })?;
+        // Let the stream settle before measuring.
+        let warmup = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < warmup {
+            control::pump(50);
+            while let Some(m) = control::next_message() {
+                if let ShellMsg::Frame(d) = m {
+                    camera.take(d)?;
+                }
+            }
+        }
+        let (cpu0, _) = system::process_usage();
+        let start = Instant::now();
+        let end = start + Duration::from_secs(seconds);
+        let mut frames = 0u32;
+        let mut max_gap = Duration::ZERO;
+        let mut last = Instant::now();
+        while Instant::now() < end {
+            control::pump(100);
+            while let Some(m) = control::next_message() {
+                if let ShellMsg::Frame(d) = m {
+                    if let Some(f) = camera.take(d)? {
+                        let _ = f.frame();
+                        frames += 1;
+                        max_gap = max_gap.max(last.elapsed());
+                        last = Instant::now();
+                    }
+                }
+            }
+        }
+        let wall = start.elapsed().as_secs_f64();
+        let (cpu1, rss) = system::process_usage();
+        let machine = (cpu1 - cpu0).as_secs_f64() / wall / cpus * 100.0;
+        println!(
+            "demand {fps:>2} fps -> native {:>2} fps: delivered {:>5.1} fps, max gap {:>4} ms, CPU {:.2}% of machine, working set {:.1} MB",
+            camera.native_fps().unwrap_or(0),
+            f64::from(frames) / wall,
+            max_gap.as_millis(),
+            machine,
+            rss as f64 / 1_048_576.0
+        );
+    }
+    camera.reconcile(&crate::policy::CameraDemand::Off)?;
+    Ok(())
 }

@@ -14,7 +14,10 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Dwm",                  # DWMWA_CLOAKED in the window probe
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
     "Win32_System_Console",                # AttachConsole for `gazedot report`
     "Win32_System_Performance",            # QueryPerformanceCounter
     "Win32_System_Threading",

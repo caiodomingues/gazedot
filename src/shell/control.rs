@@ -1,4 +1,4 @@
-//! The hidden control window and the message loop.
+//! The hidden control window and the message pump.
 //!
 //! The control window is a hidden *top-level* window (not message-only):
 //! message-only windows do not receive broadcasts such as WM_DISPLAYCHANGE
@@ -7,27 +7,42 @@
 //! GUID_CONSOLE_DISPLAY_STATE), WM_DISPLAYCHANGE, WM_APP_FRAME,
 //! WM_QUERYENDSESSION / WM_ENDSESSION.
 //!
-//! The overlay window is separate and its window proc is `DefWindowProcW`
-//! only, so `SetWindowPos`/`UpdateLayeredWindow` on it can never re-enter `App`.
+//! Window procedures only translate messages into `INBOX`; the loop drains it.
+//! The two exceptions that must act before returning (`WM_ENDSESSION`,
+//! `PBT_APMSUSPEND`) go through `URGENT`, a hook the loop installs, and take
+//! `App` with `try_borrow_mut`: a sent message can arrive while `App` is
+//! borrowed (during any cross-process call inside `feed`). If the borrow is
+//! unavailable, the message is queued and the last checkpoint stands.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
 
-use super::{App, ShellMsg};
+use super::ShellMsg;
+use crate::policy::PauseReason;
 
-pub(super) const WM_APP_FRAME: u32 = 0x8000 + 1; // WM_APP + 1; lparam = Box<camera::Delivery> raw pointer
-pub(super) const WM_APP_TRAY: u32 = 0x8000 + 2;
+pub(super) const WM_APP_FRAME: u32 = WM_APP + 1; // lparam = Box<camera::Delivery> raw pointer
+pub(super) const WM_APP_TRAY: u32 = WM_APP + 2;
+
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+
+/// A message that must be handled before the window procedure returns.
+pub(super) enum Urgent {
+    Suspend,
+    EndSession,
+}
 
 thread_local! {
-    /// Filled by window procs, drained by `run_loop`. Window procs only push.
-    static INBOX: RefCell<VecDeque<ShellMsg>> = RefCell::new(VecDeque::new());
-    /// The loop's state. The loop does not hold the borrow across
-    /// `PeekMessageW`/`DispatchMessageW`/`MsgWaitForMultipleObjectsEx`, so the
-    /// two synchronous exceptions in `wndproc` usually get it; they still use
-    /// `try_borrow_mut`, because a sent message can also arrive mid-`feed`.
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static INBOX: RefCell<VecDeque<ShellMsg>> = const { RefCell::new(VecDeque::new()) };
+    /// Returns false when it could not handle the message now (then it is queued).
+    static URGENT: RefCell<Option<Box<dyn FnMut(&Urgent) -> bool>>> = const { RefCell::new(None) };
 }
 
 pub(super) struct ControlWindow {
@@ -36,11 +51,46 @@ pub(super) struct ControlWindow {
 
 impl ControlWindow {
     pub fn create() -> anyhow::Result<Self> {
-        // TODO: RegisterClassExW { lpfnWndProc: wndproc, .. }; CreateWindowExW(WS_EX_TOOLWINDOW, .., WS_POPUP, 0,0,0,0) never shown.
-        todo!()
+        // SAFETY: class registration and window creation on this thread; the
+        // window is destroyed in Drop on the same thread.
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                lpszClassName: w!("gazedot.control"),
+                ..Default::default()
+            };
+            RegisterClassExW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("gazedot.control"),
+                w!("gazedot"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            Ok(ControlWindow { hwnd })
+        }
     }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+}
+
+impl Drop for ControlWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 }
 
@@ -49,49 +99,92 @@ pub(super) fn enqueue(msg: ShellMsg) {
     INBOX.with(|q| q.borrow_mut().push_back(msg));
 }
 
-pub(super) fn install(app: App) {
-    APP.with(|slot| *slot.borrow_mut() = Some(app));
+pub(super) fn next_message() -> Option<ShellMsg> {
+    INBOX.with(|q| q.borrow_mut().pop_front())
 }
 
-/// Runs until `App::quit`. Sleeps in the kernel between events: with the dot
-/// hidden and the user away, the thread wakes ~once per 1.5 s.
-pub(super) fn run_loop() {
-    // TODO:
-    //   loop {
-    //       let timeout = APP.with(|a| a.borrow().as_ref().unwrap().wait_timeout());   // wake_at - now, clamped
-    //       MsgWaitForMultipleObjectsEx(&[], timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    //       while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) { TranslateMessage; DispatchMessageW }   // procs push into INBOX
-    //       APP.with(|a| {
-    //           let mut a = a.borrow_mut(); let app = a.as_mut().unwrap();
-    //           while let Some(m) = INBOX.with(|q| q.borrow_mut().pop_front()) { app.dispatch(m) }
-    //           if app.wake_at.is_some_and(|w| clock.now().mono >= w) { app.feed(Event::Tick) }
-    //           if app.quit { break }
-    //       });
-    //   }
-    //   APP.with(|a| a.borrow_mut().take());   // drop App: camera stop, session end
-    todo!()
+pub(super) fn set_urgent_handler(f: impl FnMut(&Urgent) -> bool + 'static) {
+    URGENT.with(|u| *u.borrow_mut() = Some(Box::new(f)));
 }
 
-/// Translate only. Two exceptions must act before returning, because the
-/// system may proceed as soon as this returns:
-/// - WM_ENDSESSION(wParam = TRUE): process may be terminated.
-/// - PBT_APMSUSPEND: the machine may sleep before the loop runs again.
-/// Both use `APP.try_borrow_mut()`, never `borrow_mut()`: sent messages can
-/// also arrive while `App` is borrowed, during any cross-process call inside
-/// `feed` (e.g. `Shell_NotifyIconW`). If the borrow is unavailable, the
-/// message is queued as usual and the last checkpoint (≤ 30 s old) stands.
+/// Sleeps in the kernel until a message arrives or `timeout_ms` passes, then
+/// dispatches everything pending (window procs push into the inbox).
+/// Returns false once WM_QUIT is seen.
+pub(super) fn pump(timeout_ms: u32) -> bool {
+    // SAFETY: standard message loop on the thread that owns the windows.
+    unsafe {
+        if MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED {
+            tracing::warn!("MsgWaitForMultipleObjectsEx failed");
+        }
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+fn urgent(u: Urgent) -> bool {
+    URGENT.with(|h| match h.try_borrow_mut() {
+        Ok(mut h) => h.as_mut().is_some_and(|f| f(&u)),
+        Err(_) => false,
+    })
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // TODO:
-    //   WM_APP_FRAME      => push Frame(*Box::from_raw(lparam.0 as *mut Delivery))
-    //   WM_HOTKEY         => push Hotkey(wparam as i32)
-    //   WM_APP_TRAY       => right-click: tray::show_menu(hwnd) (modal: it pumps messages; App is not borrowed, fine)
-    //                        menu pick => push User(action)
-    //   WM_WTSSESSION_CHANGE: WTS_SESSION_LOCK/UNLOCK => push Pause(SessionLocked, on)
-    //   WM_POWERBROADCAST : PBT_APMSUSPEND => APP.try_borrow_mut() -> app.feed(Event::Pause(Suspended, true)); else push
-    //                       PBT_APMRESUMEAUTOMATIC => push Pause(Suspended, false)
-    //                       PBT_POWERSETTINGCHANGE(GUID_CONSOLE_DISPLAY_STATE) => push Pause(DisplayOff, state == 0)
-    //   WM_DISPLAYCHANGE  => push DisplaysChanged (coalesced: drop if one is already queued)
-    //   WM_ENDSESSION if wparam != 0 => APP.try_borrow_mut() -> app.feed(Event::Shutdown); store.end_session
-    //   _ => DefWindowProcW
-    todo!()
+    match msg {
+        WM_APP_FRAME => {
+            // SAFETY: posted by camera::ReaderCallback with a leaked Box<Delivery>.
+            let d = unsafe { Box::from_raw(lparam.0 as *mut super::camera::Delivery) };
+            enqueue(ShellMsg::Frame(*d));
+        }
+        WM_HOTKEY => enqueue(ShellMsg::Hotkey(wparam.0 as i32)),
+        WM_APP_TRAY => enqueue(ShellMsg::Tray(lparam.0 as u32 & 0xFFFF)),
+        WM_COMMAND => enqueue(ShellMsg::Menu(wparam.0 as u32 & 0xFFFF)),
+        WM_WTSSESSION_CHANGE => match wparam.0 {
+            WTS_SESSION_LOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, true)),
+            WTS_SESSION_UNLOCK => enqueue(ShellMsg::Pause(PauseReason::SessionLocked, false)),
+            _ => {}
+        },
+        WM_POWERBROADCAST => {
+            match wparam.0 as u32 {
+                PBT_APMSUSPEND => {
+                    if !urgent(Urgent::Suspend) {
+                        enqueue(ShellMsg::Pause(PauseReason::Suspended, true));
+                    }
+                }
+                PBT_APMRESUMEAUTOMATIC => enqueue(ShellMsg::Pause(PauseReason::Suspended, false)),
+                PBT_POWERSETTINGCHANGE => {
+                    // SAFETY: lparam points at a POWERBROADCAST_SETTING for this message.
+                    let s = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+                    if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 4 {
+                        let state = s.Data[0];
+                        enqueue(ShellMsg::Pause(PauseReason::DisplayOff, state == 0));
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+        WM_DISPLAYCHANGE => {
+            let queued = INBOX.with(|q| q.borrow().iter().any(|m| matches!(m, ShellMsg::DisplaysChanged)));
+            if !queued {
+                enqueue(ShellMsg::DisplaysChanged);
+            }
+        }
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && !urgent(Urgent::EndSession) {
+                enqueue(ShellMsg::User(crate::policy::UserAction::Quit));
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: default handling for everything not consumed above.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

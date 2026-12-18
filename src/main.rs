@@ -31,15 +31,53 @@ enum Command {
     Run { calibrate_now: bool, stats: bool },
     /// Print a usage summary from the database (read-only, safe while `Run` is live: WAL).
     Report { day: Option<String>, top: usize },
+    /// Measure capture cost per camera rate (and, once vision runs, per tier).
+    Bench { seconds: u64 },
 }
 
 fn parse_args() -> anyhow::Result<Command> {
-    // TODO: hand-rolled parse; no clap (binary size, startup time).
-    //   gazedot                      -> Run { calibrate_now: false, stats: false }
-    //   gazedot --calibrate          -> Run { calibrate_now: true, .. }
-    //   gazedot --stats              -> Run { stats: true, .. }  (per-minute CPU/RSS/fps lines in the log)
-    //   gazedot report [--day D] [--top N]
-    todo!()
+    parse(std::env::args().skip(1))
+}
+
+/// Hand-rolled: three verbs do not justify an argument-parsing dependency.
+fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
+    let args: Vec<String> = args.collect();
+    let value = |flag: &str| -> anyhow::Result<Option<&str>> {
+        match args.iter().position(|a| a == flag) {
+            Some(i) => args.get(i + 1).map(|v| Some(v.as_str())).ok_or_else(|| anyhow::anyhow!("{flag} needs a value")),
+            None => Ok(None),
+        }
+    };
+    let known = |allowed: &[&str]| -> anyhow::Result<()> {
+        let mut i = 1;
+        while i < args.len() {
+            anyhow::ensure!(allowed.contains(&args[i].as_str()), "unknown argument {}", args[i]);
+            i += if args[i].starts_with("--") && matches!(args[i].as_str(), "--day" | "--top" | "--seconds") { 2 } else { 1 };
+        }
+        Ok(())
+    };
+    match args.first().map(String::as_str) {
+        Some("report") => {
+            known(&["--day", "--top"])?;
+            Ok(Command::Report {
+                day: value("--day")?.map(str::to_owned),
+                top: value("--top")?.map(str::parse).transpose()?.unwrap_or(15),
+            })
+        }
+        Some("bench") => {
+            known(&["--seconds"])?;
+            Ok(Command::Bench { seconds: value("--seconds")?.map(str::parse).transpose()?.unwrap_or(10) })
+        }
+        _ => {
+            for a in &args {
+                anyhow::ensure!(matches!(a.as_str(), "--calibrate" | "--stats"), "unknown argument {a}");
+            }
+            Ok(Command::Run {
+                calibrate_now: args.iter().any(|a| a == "--calibrate"),
+                stats: args.iter().any(|a| a == "--stats"),
+            })
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -51,6 +89,10 @@ fn main() -> anyhow::Result<()> {
             shell::attach_parent_console(); // windows subsystem: borrow the caller's console for stdout
             let store = store::Store::open_read_only(&paths.database)?;
             report::print(&store, day.as_deref(), top)
+        }
+        Command::Bench { seconds } => {
+            shell::attach_parent_console();
+            shell::bench(&cfg, seconds)
         }
         Command::Run { calibrate_now, stats } => {
             init_logging(&paths.log_file, stats);

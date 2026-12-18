@@ -7,9 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
+
 use crate::policy::CoreConfig;
 use crate::gaze::CameraMount;
-use crate::shell::{HotkeyBindings, OverlayStyle};
+use crate::policy::UserAction;
+use crate::shell::{Chord, HotkeyBindings, OverlayStyle};
 
 pub struct Paths {
     pub config_file: PathBuf,
@@ -23,7 +26,14 @@ impl Paths {
     /// Config is roaming (`%APPDATA%`), data is machine-local (`%LOCALAPPDATA%`):
     /// the database and calibration are tied to this camera and these monitors.
     pub fn resolve() -> anyhow::Result<Self> {
-        todo!()
+        let roaming = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("%APPDATA% is not set"))?.join("gazedot");
+        let local = dirs::data_local_dir().ok_or_else(|| anyhow::anyhow!("%LOCALAPPDATA% is not set"))?.join("gazedot");
+        Ok(Paths {
+            config_file: roaming.join("config.toml"),
+            database: local.join("usage.sqlite3"),
+            log_file: local.join("gazedot.log"),
+            models_dir: local.join("models"),
+        })
     }
 }
 
@@ -43,7 +53,92 @@ impl Config {
     /// Missing file => defaults. Malformed file => error naming the key; the
     /// app refuses to start rather than silently ignoring a typo'd hotkey.
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
-        todo!()
+        let raw = match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str::<RawConfig>(&text).with_context(|| format!("in {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => RawConfig::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Self::validate(raw).with_context(|| format!("in {}", path.display()))
+    }
+
+    fn validate(raw: RawConfig) -> anyhow::Result<Self> {
+        let cam = raw.camera.unwrap_or_default();
+        let keys = raw.hotkeys.unwrap_or_default();
+        let dot = raw.dot.unwrap_or_default();
+        let t = raw.tracking.unwrap_or_default();
+
+        let chord = |v: Option<String>, default: &str| Chord::parse(v.as_deref().unwrap_or(default)).map_err(anyhow::Error::msg);
+        let hotkeys = HotkeyBindings {
+            chords: [
+                (UserAction::ToggleDot, chord(keys.toggle_dot, "Ctrl+Alt+G")?),
+                (UserAction::Calibrate, chord(keys.calibrate, "Ctrl+Alt+C")?),
+                (UserAction::TogglePause, chord(keys.pause, "Ctrl+Alt+P")?),
+            ],
+        };
+        anyhow::ensure!(
+            hotkeys.chords.iter().enumerate().all(|(i, a)| hotkeys.chords[..i].iter().all(|b| a.1 != b.1)),
+            "two hotkeys use the same chord"
+        );
+
+        let opacity = dot.opacity.unwrap_or(0.55);
+        anyhow::ensure!((0.05..=1.0).contains(&opacity), "dot.opacity must be within 0.05..=1.0");
+        let diameter = dot.diameter_px.unwrap_or(18);
+        anyhow::ensure!((4..=128).contains(&diameter), "dot.diameter_px must be within 4..=128");
+        let overlay = OverlayStyle { dot_diameter_px: diameter, dot_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
+
+        let fps = |v: Option<u32>, default: u32, key: &str| -> anyhow::Result<u32> {
+            let f = v.unwrap_or(default);
+            anyhow::ensure!((1..=30).contains(&f), "tracking.{key} must be within 1..=30");
+            Ok(f)
+        };
+        let ms = |v: Option<u64>, default: u64| Duration::from_millis(v.unwrap_or(default));
+        let core = CoreConfig {
+            switch_dwell: ms(t.switch_dwell_ms, 600),
+            off_screen_dwell: Duration::from_millis(1500),
+            away_after: ms(t.away_after_ms, 4000),
+            input_grace: Duration::from_secs(10),
+            checkpoint_every: Duration::from_secs(t.checkpoint_s.unwrap_or(30).clamp(5, 600)),
+            dot_fps: fps(t.dot_fps, 30, "dot_fps")?,
+            log_fps: fps(t.log_fps, 10, "log_fps")?,
+            reacquire_fps: 10,
+            sleep_after: Duration::from_secs(60 * t.sleep_after_min.unwrap_or(20).max(1)),
+            dot_visible_on_start: dot.visible_on_start.unwrap_or(false),
+        };
+
+        let display = cam.above_display.unwrap_or(1);
+        anyhow::ensure!(display >= 1, "camera.above_display is 1-based");
+        let camera_mount = CameraMount {
+            above_display: format!("\\\\.\\DISPLAY{display}"),
+            offset_x_mm: cam.offset_x_mm.unwrap_or(0.0),
+            offset_y_mm: cam.offset_y_mm.unwrap_or(10.0),
+        };
+        Ok(Config { core, camera_mount, camera_name: cam.name, hotkeys, overlay })
+    }
+}
+
+fn parse_color(s: &str) -> anyhow::Result<[u8; 3]> {
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    anyhow::ensure!(hex.len() == 6, "dot.color must be #rrggbb, got {s:?}");
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| anyhow::anyhow!("dot.color must be #rrggbb, got {s:?}"));
+    Ok([byte(0)?, byte(2)?, byte(4)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let c = Config::validate(toml::from_str("").unwrap()).unwrap();
+        assert_eq!(c.core.log_fps, 10);
+        assert_eq!(c.camera_mount.above_display, r"\\.\DISPLAY1");
+    }
+
+    #[test]
+    fn typos_are_errors() {
+        assert!(toml::from_str::<RawConfig>("[dot]\ncolour = \"#fff\"").is_err());
+        let raw = toml::from_str::<RawConfig>("[hotkeys]\ntoggle_dot = \"Ctrl+Alt+P\"").unwrap();
+        assert!(Config::validate(raw).is_err());
     }
 }
 
@@ -57,7 +152,7 @@ struct RawConfig {
     tracking: Option<RawTracking>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawCamera {
     name: Option<String>,
@@ -69,7 +164,7 @@ struct RawCamera {
     offset_y_mm: Option<f32>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawHotkeys {
     toggle_dot: Option<String>, // default "Ctrl+Alt+G"
@@ -77,7 +172,7 @@ struct RawHotkeys {
     pause: Option<String>,      // default "Ctrl+Alt+P"
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawDot {
     diameter_px: Option<u32>, // default 18 (at 100% scale; multiplied by monitor DPI scale)
@@ -86,7 +181,7 @@ struct RawDot {
     visible_on_start: Option<bool>, // default false
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawTracking {
     /// Minimum dwell before a span switches window, ms. Default 600.
