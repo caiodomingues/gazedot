@@ -254,6 +254,8 @@ Added after the user asked for a UI to watch tracking and calibration. Tauri tak
 - **Single owners.** One tray (Tauri's, so the native `tray.rs` was deleted). One single-instance guard (the named mutex; no Tauri plugin). A second launch finds the engine's control window by class and posts `WM_APP_SHOW`.
 - **Lifetime.** Closing the dashboard destroys the webview (`ExitRequested` is prevented), so WebView2 memory is held only while it is open. Quit (tray, or end of session) goes to the engine first; the engine closes its open span and calls `UiSink::stopped`, which ends the Tauri loop.
 - **Crates.** Library (`gazedot`), CLI (`gazedot-cli`: bench, report, vision-check), app (`app/src-tauri`, binary `gazedot`). Tauri pulls its own `windows` crate version; nothing Win32-typed crosses the boundary (HWNDs travel as `isize`).
+- **Build.** `npm run app` in `app/` (`tauri build --no-bundle`). A plain `cargo build -p gazedot-app` compiles Tauri in dev mode, and that binary loads the dev server URL instead of the embedded frontend.
+- **Measured** (C920, face in frame, release build): vision 8.8 ms per frame with the landmarker running; with the dashboard open and previewing at 15 fps the tracker process uses 0.91% of the machine at 72 MB, plus about 120 MB for WebView2, which is freed when the dashboard closes.
 - **Reads.** The dashboard's "today" view opens a read-only SQLite connection per request. The single-writer rule from synthesis is unchanged: the engine is still the only writer.
 
 ## Synthesis decision

@@ -226,6 +226,12 @@ impl Overlay {
     }
 }
 
+impl Overlay {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         // SAFETY: objects created in `create` on this thread.

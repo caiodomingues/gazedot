@@ -272,6 +272,8 @@ struct App {
     shared: Arc<Shared>,
     sink: Arc<dyn UiSink>,
     hotkey_labels: Vec<(String, String)>,
+    /// Kept apart from `notice` so later notices do not hide it.
+    hotkey_notice: Option<String>,
     preview: bool,
     face: Option<f32>,
     brightness: f32,
@@ -305,10 +307,11 @@ impl App {
         let overlay = overlay::Overlay::create(cfg.overlay.clone())?;
         let (hotkeys, failed) = hotkeys::Hotkeys::register(control.hwnd(), cfg.hotkeys.clone());
         let hotkey_labels = cfg.hotkeys.chords.iter().map(|(a, c)| (hotkey_label(*a).to_owned(), c.to_string())).collect();
+        let probe = probe::WindowProbe::new(overlay.hwnd());
         let camera = camera::Camera::new(control.hwnd(), cfg.camera_name.as_deref());
         let vision = crate::vision::Vision::load()?;
         let core = Core::new(cfg.core.clone(), session, now);
-        let notice = (!failed.is_empty()).then(|| {
+        let hotkey_notice = (!failed.is_empty()).then(|| {
             let list: Vec<String> = failed.iter().map(|(a, c)| format!("{} ({c})", hotkey_label(*a))).collect();
             format!("Atalhos em uso por outro app: {}", list.join(", "))
         });
@@ -317,7 +320,7 @@ impl App {
             vision,
             overlay,
             hotkeys,
-            probe: probe::WindowProbe::new(),
+            probe,
             control,
             core,
             effects: Vec::with_capacity(16),
@@ -331,10 +334,11 @@ impl App {
             shared,
             sink,
             hotkey_labels,
+            hotkey_notice,
             preview: false,
             face: None,
             brightness: 0.0,
-            notice,
+            notice: None,
             last_processed: None,
             last_publish: Instant::now(),
             wake_at: None,
@@ -523,7 +527,10 @@ impl App {
             vision_ms: self.metrics.vision_ms,
             cpu_pct: self.metrics.cpu_pct,
             rss_mb: self.metrics.rss_mb,
-            notice: self.notice.clone(),
+            notice: match (&self.notice, &self.hotkey_notice) {
+                (Some(n), Some(h)) => Some(format!("{n} {h}")),
+                (n, h) => n.clone().or_else(|| h.clone()),
+            },
             hotkeys: self.hotkey_labels.clone(),
         };
         *self.shared.status.lock().expect("status lock") = status;

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "app": "tauri build --no-bundle"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1"

@@ -1,5 +1,5 @@
 //! "Which top-level window is at this desktop point?" without ever answering
-//! "our own overlay".
+//! "our own overlay". The dashboard is a normal window and is attributed like any other.
 //!
 //! Primary: `WindowFromPoint` skips layered + WS_EX_TRANSPARENT windows, so
 //! the overlay is invisible to it. Defence in depth (the overlay's styles are
@@ -18,7 +18,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PWSTR};
@@ -30,16 +30,16 @@ const EXE_CACHE: usize = 32;
 const EXE_REVALIDATE_S: u64 = 60;
 
 pub(super) struct WindowProbe {
-    own_pid: u32,
+    /// The gaze overlay's window, as a raw handle value.
+    overlay: isize,
     /// pid -> image path, move-to-front, 32 entries, entries older than 60 s
     /// re-validated (pid reuse). Most probes hit: the user looks at a handful of apps.
     exe_cache: Vec<(u32, Arc<str>, Instant)>,
 }
 
 impl WindowProbe {
-    pub fn new() -> Self {
-        // SAFETY: plain query.
-        WindowProbe { own_pid: unsafe { GetCurrentProcessId() }, exe_cache: Vec::with_capacity(EXE_CACHE) }
+    pub fn new(overlay: HWND) -> Self {
+        WindowProbe { overlay: overlay.0 as isize, exe_cache: Vec::with_capacity(EXE_CACHE) }
     }
 
     /// Votes over `p` and four points on a circle of `radius_px` around it;
@@ -79,8 +79,8 @@ impl WindowProbe {
             let mut root = GetAncestor(hwnd, GA_ROOT);
             let mut pid = 0u32;
             GetWindowThreadProcessId(root, Some(&mut pid));
-            if pid == self.own_pid {
-                (root, pid) = self.below_own(root, p)?;
+            if root.0 as isize == self.overlay {
+                (root, pid) = self.below_overlay(root, p)?;
             }
             let mut class = [0u16; 64];
             let n = GetClassNameW(root, &mut class) as usize;
@@ -101,19 +101,18 @@ impl WindowProbe {
         }
     }
 
-    /// First visible, uncloaked, foreign top-level window below ours that contains `p`.
-    fn below_own(&self, own_root: HWND, p: DesktopPoint) -> Option<(HWND, u32)> {
+    /// First visible, uncloaked top-level window below the overlay that contains `p`.
+    fn below_overlay(&self, overlay: HWND, p: DesktopPoint) -> Option<(HWND, u32)> {
         // SAFETY: z-order walk with plain queries.
         unsafe {
-            let mut w = GetWindow(own_root, GW_HWNDNEXT).ok()?;
+            let mut w = GetWindow(overlay, GW_HWNDNEXT).ok()?;
             loop {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(w, Some(&mut pid));
                 let mut rect = RECT::default();
                 let mut cloaked = 0u32;
                 let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
-                if pid != self.own_pid
-                    && IsWindowVisible(w).as_bool()
+                if IsWindowVisible(w).as_bool()
                     && cloaked == 0
                     && GetWindowRect(w, &mut rect).is_ok()
                     && p.x >= rect.left
