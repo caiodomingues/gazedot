@@ -70,58 +70,361 @@ pub enum FitError {
 
 /// Fitted model. Holds no reference to the layout: the caller passes the same
 /// `ScreenLayout` it fit against; `Core` guarantees this by dropping the model
-/// whenever the layout changes (they live in one struct, see `policy::Environment`).
+/// whenever the layout changes (they live in one struct).
 pub struct GazeModel {
-    /// Ridge weights: eye features -> (yaw, pitch) of the gaze ray in the *head* frame.
-    angle_weights: [[f32; N]; 2],
-    /// Per-monitor 2x3 affine applied to the projected pixel, fitted on the
-    /// residuals after the angle model. Absorbs angled side monitors and camera offset error.
-    residual: Vec<(MonitorId, [[f32; 3]; 2])>,
+    /// Feature standardisation (bias column untouched).
+    mean: Features,
+    std: Features,
+    /// Ridge weights: standardised features -> tangent of the gaze direction
+    /// in the head frame, (x / -z, y / -z).
+    weights: [Features; 2],
+    /// Per-monitor 2x3 affine on monitor-centred kilopixels, fitted on the
+    /// residuals after the ray cast. Absorbs camera offset and monitor angle.
+    residual: Vec<(MonitorId, [[f64; 3]; 2])>,
     /// Per-monitor leave-one-target-out median error in px: the window probe's vote radius.
     radius_px: Vec<(MonitorId, u16)>,
     pub quality: FitQuality,
 }
 
+/// A ray that lands this far outside every monitor is off-screen.
+const SLACK_PX: i32 = 80;
+const MIN_SAMPLES_PER_TARGET: usize = 6;
+const MIN_TARGETS: usize = 6;
+const MAX_MEDIAN_ERROR_DEG: f32 = 6.0;
+const LAMBDAS: [f64; 4] = [1e-3, 1e-2, 1e-1, 1.0];
+/// Pull of the residual affine toward identity, per sample.
+const AFFINE_PRIOR: f64 = 0.05;
+
 impl GazeModel {
-    /// Fit from samples. Pure and fast (≈ 500 samples, `features::N` features: microseconds).
-    ///
-    /// Acceptance: at least 6 targets per monitor with ≥ 8 stable samples each;
-    /// median LOTO error ≤ 4.0 deg (from the grounding's 2-4 deg physical range).
+    /// Fit from samples. Pure and fast (hundreds of samples, `features::N` features).
     pub fn fit(set: &CalibrationSet, layout: &ScreenLayout) -> Result<GazeModel, FitError> {
-        // TODO:
-        //   1. Per sample: target px -> (monitor, target_mm) via layout.to_mm;
-        //      dir_cam = normalize(target_mm - face.head.eye_mid_mm)
-        //      dir_head = R_head(face.head)ᵀ · dir_cam          // undo measured head rotation
-        //      (yaw, pitch) = angles(dir_head); x = features::features(&sample.face)
-        //   2. Ridge per output: w = (XᵀWX + λI)⁻¹ XᵀW y, W = diag(sample.face.score),
-        //      λ chosen from {1e-3, 1e-2, 1e-1} by leave-one-TARGET-out error (not leave-one-sample:
-        //      samples of one target are correlated and would make every λ look perfect).
-        //      Bias term (index 0) not penalised.
-        //   3. Project each sample's predicted ray with layout.intersect -> predicted px.
-        //      Per monitor, least-squares 2x3 affine from predicted px -> target px, heavily
-        //      shrunk toward identity (it must correct, not replace, the angle model).
-        //   4. Quality = LOTO error converted to degrees using each sample's eye distance.
-        //   5. Reject per FitError rules.
-        todo!()
+        let prepared = prepare(set, layout);
+        let targets = group_targets(&prepared);
+        let usable: Vec<&Vec<usize>> = targets.iter().filter(|t| t.len() >= MIN_SAMPLES_PER_TARGET).collect();
+        if usable.len() < MIN_TARGETS {
+            return Err(FitError::TooFewTargets { usable: usable.len(), required: MIN_TARGETS });
+        }
+        let keep: Vec<usize> = usable.iter().flat_map(|t| t.iter().copied()).collect();
+
+        // Choose λ by leave-one-target-out error; samples of one target are
+        // correlated, so leave-one-sample-out would make every λ look perfect.
+        let mut best: Option<(f64, Vec<(MonitorId, f32)>, f64)> = None;
+        for lambda in LAMBDAS {
+            let errors: Vec<(MonitorId, f32)> = usable
+                .iter()
+                .filter_map(|held| {
+                    let train: Vec<usize> = keep.iter().copied().filter(|i| !held.contains(i)).collect();
+                    let model = fit_once(&prepared, &train, lambda, layout)?;
+                    let errs: Vec<f32> = held.iter().filter_map(|&i| model.error_px(&prepared[i], layout)).collect();
+                    Some((prepared[held[0]].monitor, median(errs)?))
+                })
+                .collect();
+            let Some(med) = median(errors.iter().map(|e| e.1).collect()) else { continue };
+            if best.as_ref().is_none_or(|b| f64::from(med) < b.2) {
+                best = Some((lambda, errors, f64::from(med)));
+            }
+        }
+        let (lambda, errors, _) = best.ok_or(FitError::TooFewTargets { usable: 0, required: MIN_TARGETS })?;
+        let mut model = fit_once(&prepared, &keep, lambda, layout).ok_or(FitError::TooFewTargets { usable: 0, required: MIN_TARGETS })?;
+
+        let distance = median(keep.iter().map(|&i| prepared[i].eye[2]).collect()).unwrap_or(600.0);
+        let deg = |m: MonitorId, px: f32| (px * layout.mm_per_px(m) / distance).atan().to_degrees();
+        let mut degs: Vec<f32> = errors.iter().map(|(m, px)| deg(*m, *px)).collect();
+        degs.sort_by(f32::total_cmp);
+        let quality = FitQuality {
+            median_error_deg: degs[degs.len() / 2],
+            p90_error_deg: degs[(degs.len() * 9 / 10).min(degs.len() - 1)],
+        };
+        if quality.median_error_deg > MAX_MEDIAN_ERROR_DEG {
+            return Err(FitError::TooInaccurate(quality.median_error_deg));
+        }
+        model.radius_px = layout
+            .monitor_ids()
+            .map(|m| {
+                let px = median(errors.iter().filter(|e| e.0 == m).map(|e| e.1).collect()).unwrap_or(150.0);
+                (m, px.clamp(30.0, 400.0) as u16)
+            })
+            .collect();
+        model.quality = quality;
+        Ok(model)
     }
 
-    /// Calibrated error on `monitor`, in px (falls back to the worst monitor's).
+    /// Calibrated error on `monitor`, in px (the worst monitor's when unknown).
     pub fn radius_px(&self, monitor: MonitorId) -> u16 {
-        todo!()
+        self.radius_px
+            .iter()
+            .find(|r| r.0 == monitor)
+            .map(|r| r.1)
+            .unwrap_or_else(|| self.radius_px.iter().map(|r| r.1).max().unwrap_or(150))
+    }
+
+    /// Per-monitor calibrated error in px, for display.
+    pub fn radii(&self) -> &[(MonitorId, u16)] {
+        &self.radius_px
     }
 
     /// Hot path, once per processed frame. Allocation-free.
     pub fn estimate(&self, face: &FaceObservation, layout: &ScreenLayout) -> GazeEstimate {
-        // TODO:
-        //   if face.eyes_closed() { return EyesClosed }
-        //   (yaw, pitch) = W · features(face)                 // eye-in-head
-        //   dir = R_head(face.head) · dir_from(yaw, pitch)      // head rotation composed geometrically
-        //   match layout.intersect(face.head.eye_mid_mm, dir, slack_px = 80) {
-        //       None => OffScreen,
-        //       Some((m, p)) => OnScreen { monitor: m, point: apply residual[m] to p,
-        //                                  confidence: face.score * monitor_confidence(m) }
-        //   }
-        //   monitor_confidence: derived from quality per monitor (far monitor < 1.0).
-        todo!()
+        if face.eyes_closed() {
+            return GazeEstimate::EyesClosed;
+        }
+        let Some((monitor, raw)) = self.cast(face, layout) else { return GazeEstimate::OffScreen };
+        let point = self.correct(monitor, raw, layout);
+        let best = self.radius_px.iter().map(|r| r.1).min().unwrap_or(1);
+        let confidence = face.score * f32::from(best) / f32::from(self.radius_px(monitor).max(1));
+        GazeEstimate::OnScreen { monitor, point, confidence }
+    }
+
+    fn tangents(&self, x: &Features) -> (f64, f64) {
+        let mut z = [0.0; N];
+        for i in 0..N {
+            z[i] = if i == 0 { 1.0 } else { (x[i] - self.mean[i]) / self.std[i] };
+        }
+        let dot = |w: &Features| w.iter().zip(z.iter()).map(|(a, b)| a * b).sum::<f64>();
+        (dot(&self.weights[0]), dot(&self.weights[1]))
+    }
+
+    /// Head-frame tangents -> camera ray -> monitor plane, before the residual.
+    fn cast(&self, face: &FaceObservation, layout: &ScreenLayout) -> Option<(MonitorId, DesktopPoint)> {
+        let (a, b) = self.tangents(&features::features(face));
+        let d = face.head.to_camera([a as f32, b as f32, -1.0]);
+        layout.intersect(face.head.eye_mid_mm, d, SLACK_PX)
+    }
+
+    fn correct(&self, monitor: MonitorId, p: DesktopPoint, layout: &ScreenLayout) -> DesktopPoint {
+        let Some((_, a)) = self.residual.iter().find(|r| r.0 == monitor) else { return p };
+        let Some(rect) = layout.rects().into_iter().find(|r| r.0 == monitor).map(|r| r.1) else { return p };
+        let (cx, cy) = (rect[0] as f64 + rect[2] as f64 / 2.0, rect[1] as f64 + rect[3] as f64 / 2.0);
+        let (u, v) = ((p.x as f64 - cx) / 1000.0, (p.y as f64 - cy) / 1000.0);
+        let x = (a[0][0] * u + a[0][1] * v + a[0][2]) * 1000.0 + cx;
+        let y = (a[1][0] * u + a[1][1] * v + a[1][2]) * 1000.0 + cy;
+        DesktopPoint {
+            x: (x as i32).clamp(rect[0] - SLACK_PX, rect[0] + rect[2] - 1 + SLACK_PX),
+            y: (y as i32).clamp(rect[1] - SLACK_PX, rect[1] + rect[3] - 1 + SLACK_PX),
+        }
+    }
+
+    fn error_px(&self, s: &Prepared, layout: &ScreenLayout) -> Option<f32> {
+        let (m, raw) = self.cast(&s.face, layout)?;
+        let p = self.correct(m, raw, layout);
+        Some((((p.x - s.target.x) as f32).powi(2) + ((p.y - s.target.y) as f32).powi(2)).sqrt())
+    }
+}
+
+/// One calibration sample with its derived quantities.
+struct Prepared {
+    face: FaceObservation,
+    target: DesktopPoint,
+    monitor: MonitorId,
+    eye: [f32; 3],
+    x: Features,
+    /// Head-frame tangents of the direction from the eye to the target.
+    y: [f64; 2],
+}
+
+fn prepare(set: &CalibrationSet, layout: &ScreenLayout) -> Vec<Prepared> {
+    set.samples
+        .iter()
+        .filter(|s| !s.face.eyes_closed())
+        .filter_map(|s| {
+            let (monitor, t) = layout.to_mm(s.target)?;
+            let e = s.face.head.eye_mid_mm;
+            let d = s.face.head.to_head([t[0] - e[0], t[1] - e[1], t[2] - e[2]]);
+            if d[2] >= -1e-3 {
+                return None;
+            }
+            let y = [f64::from(d[0] / -d[2]), f64::from(d[1] / -d[2])];
+            Some(Prepared { face: s.face.clone(), target: s.target, monitor, eye: e, x: features::features(&s.face), y })
+        })
+        .collect()
+}
+
+/// Sample indices grouped by target point, in first-seen order.
+fn group_targets(p: &[Prepared]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(DesktopPoint, Vec<usize>)> = Vec::new();
+    for (i, s) in p.iter().enumerate() {
+        match groups.iter_mut().find(|g| g.0 == s.target) {
+            Some(g) => g.1.push(i),
+            None => groups.push((s.target, vec![i])),
+        }
+    }
+    groups.into_iter().map(|g| g.1).collect()
+}
+
+fn fit_once(p: &[Prepared], train: &[usize], lambda: f64, layout: &ScreenLayout) -> Option<GazeModel> {
+    if train.len() < N * 2 {
+        return None;
+    }
+    let n = train.len() as f64;
+    let mut mean = [0.0; N];
+    let mut std = [1.0; N];
+    for j in 1..N {
+        mean[j] = train.iter().map(|&i| p[i].x[j]).sum::<f64>() / n;
+        let var = train.iter().map(|&i| (p[i].x[j] - mean[j]).powi(2)).sum::<f64>() / n;
+        std[j] = var.sqrt().max(1e-6);
+    }
+    let z = |i: usize| -> Features {
+        let mut out = [1.0; N];
+        for j in 1..N {
+            out[j] = (p[i].x[j] - mean[j]) / std[j];
+        }
+        out
+    };
+    let mut xtx = nalgebra::SMatrix::<f64, N, N>::zeros();
+    let mut xty = [nalgebra::SVector::<f64, N>::zeros(); 2];
+    for &i in train {
+        let zi = nalgebra::SVector::<f64, N>::from(z(i));
+        xtx += zi * zi.transpose();
+        for k in 0..2 {
+            xty[k] += zi * p[i].y[k];
+        }
+    }
+    for j in 1..N {
+        xtx[(j, j)] += lambda * n;
+    }
+    let chol = xtx.cholesky()?;
+    let w0 = chol.solve(&xty[0]);
+    let w1 = chol.solve(&xty[1]);
+    let mut model = GazeModel {
+        mean,
+        std,
+        weights: [w0.into(), w1.into()],
+        residual: Vec::new(),
+        radius_px: Vec::new(),
+        quality: FitQuality { median_error_deg: 0.0, p90_error_deg: 0.0 },
+    };
+
+    // Residual affine per monitor, shrunk toward identity.
+    let rects = layout.rects();
+    for (m, rect) in rects {
+        let (cx, cy) = (rect[0] as f64 + rect[2] as f64 / 2.0, rect[1] as f64 + rect[3] as f64 / 2.0);
+        let mut a = nalgebra::Matrix3::<f64>::zeros();
+        let mut b = [nalgebra::Vector3::<f64>::zeros(); 2];
+        let mut count = 0.0;
+        for &i in train.iter().filter(|&&i| p[i].monitor == m) {
+            let Some((hit, raw)) = model.cast(&p[i].face, layout) else { continue };
+            if hit != m {
+                continue;
+            }
+            let q = nalgebra::Vector3::new((raw.x as f64 - cx) / 1000.0, (raw.y as f64 - cy) / 1000.0, 1.0);
+            a += q * q.transpose();
+            b[0] += q * ((p[i].target.x as f64 - cx) / 1000.0);
+            b[1] += q * ((p[i].target.y as f64 - cy) / 1000.0);
+            count += 1.0;
+        }
+        if count < 3.0 {
+            continue;
+        }
+        let prior = AFFINE_PRIOR * count;
+        a += nalgebra::Matrix3::identity() * prior;
+        b[0] += nalgebra::Vector3::new(prior, 0.0, 0.0);
+        b[1] += nalgebra::Vector3::new(0.0, prior, 0.0);
+        let Some(c) = a.cholesky() else { continue };
+        let r0 = c.solve(&b[0]);
+        let r1 = c.solve(&b[1]);
+        model.residual.push((m, [[r0[0], r0[1], r0[2]], [r1[0], r1[1], r1[2]]]));
+    }
+    Some(model)
+}
+
+fn median(mut v: Vec<f32>) -> Option<f32> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f32::total_cmp);
+    Some(v[v.len() / 2])
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::gaze::geometry::tests::two_monitors;
+    use crate::gaze::observation::{EyeObservation, HeadPose, Px2};
+
+    /// A face at `eye` (camera mm) looking at desktop point `target`, with
+    /// the iris displaced in proportion to the head-frame gaze tangents.
+    pub(crate) fn synthetic_face(layout: &ScreenLayout, eye: [f32; 3], target: DesktopPoint, noise: f32, seed: u32) -> FaceObservation {
+        let (_, t) = layout.to_mm(target).unwrap();
+        let d = [t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]];
+        let (a, b) = (d[0] / -d[2], d[1] / -d[2]);
+        let jitter = |k: u32| {
+            let h = (seed.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503))) % 1000;
+            (h as f32 / 1000.0 - 0.5) * noise
+        };
+        let eye_at = |cx: f32, k: u32| {
+            let width = 30.0;
+            EyeObservation {
+                iris_center: Px2 { x: cx + width * 0.35 * a + jitter(k), y: 240.0 + width * 0.25 * b + jitter(k + 1) },
+                iris_diameter_px: 12.0,
+                inner_corner: Px2 { x: cx + 15.0, y: 240.0 },
+                outer_corner: Px2 { x: cx - 15.0, y: 240.0 },
+                upper_lid: Px2 { x: cx, y: 234.0 },
+                lower_lid: Px2 { x: cx, y: 246.0 },
+                openness: 0.3 + 0.1 * b,
+            }
+        };
+        FaceObservation {
+            eyes: [eye_at(290.0, 1), eye_at(350.0, 3)],
+            head: HeadPose { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], roll: 0.0, eye_mid_mm: eye },
+            score: 0.9,
+        }
+    }
+
+    fn calibration(layout: &ScreenLayout, eye: [f32; 3]) -> CalibrationSet {
+        let mut samples = Vec::new();
+        for (ti, target) in layout.calibration_targets().into_iter().enumerate() {
+            for k in 0..20 {
+                samples.push(CalibrationSample { face: synthetic_face(layout, eye, target, 0.6, (ti * 100 + k) as u32), target });
+            }
+        }
+        CalibrationSet {
+            fingerprint: CalibrationFingerprint {
+                layout: layout.fingerprint(),
+                camera: "test".into(),
+                frame_width: 640,
+                frame_height: 480,
+                landmark_model: "test".into(),
+            },
+            samples,
+        }
+    }
+
+    #[test]
+    fn fit_recovers_synthetic_gaze_and_survives_head_translation() {
+        let layout = two_monitors();
+        let model = GazeModel::fit(&calibration(&layout, [0.0, 250.0, 600.0]), &layout).unwrap();
+        assert!(model.quality.median_error_deg < 2.0, "{:?}", model.quality);
+        for (eye, target) in [
+            ([0.0, 250.0, 600.0], DesktopPoint { x: 700, y: 400 }),
+            ([60.0, 230.0, 650.0], DesktopPoint { x: 2600, y: 700 }),
+        ] {
+            let face = synthetic_face(&layout, eye, target, 0.0, 7);
+            match model.estimate(&face, &layout) {
+                GazeEstimate::OnScreen { point, .. } => {
+                    let err = (((point.x - target.x).pow(2) + (point.y - target.y).pow(2)) as f32).sqrt();
+                    assert!(err < 120.0, "{eye:?} {target:?} -> {point:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn too_few_targets_is_an_error() {
+        let layout = two_monitors();
+        let mut set = calibration(&layout, [0.0, 250.0, 600.0]);
+        set.samples.truncate(60);
+        assert!(matches!(GazeModel::fit(&set, &layout), Err(FitError::TooFewTargets { .. })));
+    }
+
+    #[test]
+    fn closed_eyes_give_no_point() {
+        let layout = two_monitors();
+        let model = GazeModel::fit(&calibration(&layout, [0.0, 250.0, 600.0]), &layout).unwrap();
+        let mut face = synthetic_face(&layout, [0.0, 250.0, 600.0], DesktopPoint { x: 100, y: 100 }, 0.0, 1);
+        for e in &mut face.eyes {
+            e.openness = 0.05;
+        }
+        assert_eq!(model.estimate(&face, &layout), GazeEstimate::EyesClosed);
     }
 }

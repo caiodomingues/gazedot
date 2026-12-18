@@ -22,7 +22,7 @@ pub struct DesktopPoint {
 /// after a display change: the core drops the model (and its ids) whenever
 /// the layout changes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct MonitorId(u8);
+pub struct MonitorId(pub(crate) u8);
 
 /// What the shell reads from Windows for one monitor. Domain type, no HMONITOR.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,77 +52,233 @@ pub struct CameraMount {
 
 #[derive(Debug)]
 struct Monitor {
-    id: MonitorId,
     info: DisplayInfo,
-    /// Top-left corner of the active area in the camera frame, mm.
-    origin_mm: [f32; 3],
-    /// mm per physical pixel along x and y (from width_mm / width).
+    /// Top-left corner of the active area in desk millimetres (x to the
+    /// user's right, y down, origin at the anchor monitor's top-left).
+    origin_mm: [f32; 2],
+    /// mm per physical pixel along x and y.
     mm_per_px: [f32; 2],
 }
 
 /// Immutable once built. Rebuilt (never mutated) on WM_DISPLAYCHANGE.
+///
+/// Camera frame: +x image right (the user's LEFT, since the camera faces the
+/// user), +y down, +z toward the user. The screens lie in z = 0. A desk point
+/// (x_d, y_d) is at camera (cam_x - x_d, y_d - cam_y, 0).
 #[derive(Debug)]
 pub struct ScreenLayout {
     monitors: Vec<Monitor>,
     mount: CameraMount,
+    /// Camera lens position in desk millimetres.
+    camera_mm: [f32; 2],
 }
 
+/// 24" 1080p pixel pitch, used when a monitor reports no physical size.
+const FALLBACK_MM_PER_PX: f32 = 0.2767;
+
 impl ScreenLayout {
-    /// Lays the monitors out on the z = 0 plane using their pixel rectangles
-    /// and mm-per-px, anchored so that the camera (origin) is at
-    /// `mount.offset` above the top-centre of `mount.above_display`.
-    ///
-    /// Monitors with unknown physical size get 0.2767 mm/px (24" 1080p) and a
-    /// warning in the log; the residual affine covers the error.
+    /// Monitors are laid out edge to edge as their pixel rectangles are,
+    /// using the anchor monitor's pitch for the gaps between them. The camera
+    /// sits `mount.offset_y_mm` above the top edge of `mount.above_display`,
+    /// `offset_x_mm` right of its centre. Calibration absorbs errors in all of
+    /// this: a wrong offset shifts every hit by the same amount, which the
+    /// per-monitor affine removes.
     pub fn new(displays: Vec<DisplayInfo>, mount: CameraMount) -> Self {
-        // TODO:
-        //   anchor = display named mount.above_display (fallback: primary at (0,0))
-        //   for each display d:
-        //     mm_per_px = (d.width_mm / d.width, d.height_mm / d.height)   (fallback constant)
-        //     // pixel-space offset from anchor's top-centre, converted with the anchor's mm/px
-        //     // for the horizontal gap and each monitor's own mm/px for its extent:
-        //     origin_x = (d.left - (anchor.left + anchor.width/2)) * anchor_mm_per_px.x - mount.offset_x_mm
-        //     origin_y = (d.top - anchor.top) * anchor_mm_per_px.y + mount.offset_y_mm
-        //     origin_mm = [origin_x, origin_y, 0.0]
-        todo!()
+        let pitch = |d: &DisplayInfo| {
+            if d.width_mm > 0.0 && d.height_mm > 0.0 {
+                [d.width_mm / d.width as f32, d.height_mm / d.height as f32]
+            } else {
+                [FALLBACK_MM_PER_PX; 2]
+            }
+        };
+        let anchor = displays
+            .iter()
+            .find(|d| d.device_name.eq_ignore_ascii_case(&mount.above_display))
+            .or_else(|| displays.iter().find(|d| d.left == 0 && d.top == 0))
+            .or(displays.first())
+            .cloned();
+        let (a_left, a_top, a_pitch, a_width) = match &anchor {
+            Some(a) => (a.left, a.top, pitch(a), a.width),
+            None => (0, 0, [FALLBACK_MM_PER_PX; 2], 0),
+        };
+        let monitors = displays
+            .into_iter()
+            .map(|d| Monitor {
+                origin_mm: [(d.left - a_left) as f32 * a_pitch[0], (d.top - a_top) as f32 * a_pitch[1]],
+                mm_per_px: pitch(&d),
+                info: d,
+            })
+            .collect();
+        let camera_mm = [a_width as f32 / 2.0 * a_pitch[0] + mount.offset_x_mm, -mount.offset_y_mm];
+        ScreenLayout { monitors, mount, camera_mm }
     }
 
-    /// Intersects a gaze ray with the monitor planes. Returns the monitor hit
+    fn id(i: usize) -> MonitorId {
+        MonitorId(i as u8)
+    }
+
+    pub fn monitor_ids(&self) -> impl Iterator<Item = MonitorId> + '_ {
+        (0..self.monitors.len()).map(Self::id)
+    }
+
+    /// Intersects a gaze ray with the screen plane. Returns the monitor hit
     /// and the desktop pixel, or `None` when the ray misses every monitor
-    /// (keyboard, phone, window behind the desk): that is `OffScreen`, not an error.
-    /// A margin of `slack_px` outside the bezel still counts as on that
-    /// monitor (clamped), because 2-4 degrees of error near an edge is normal.
+    /// (keyboard, phone): that is `OffScreen`, not an error. Up to `slack_px`
+    /// outside a monitor still counts as on it (clamped), because 2-4 degrees
+    /// of error near an edge is normal.
     pub fn intersect(&self, origin_mm: [f32; 3], dir: [f32; 3], slack_px: i32) -> Option<(MonitorId, DesktopPoint)> {
-        // TODO: plane z = 0: t = -origin.z / dir.z (reject dir.z >= 0: looking away from screens);
-        //   hit = origin + t*dir; for each monitor convert to px, accept if inside rect expanded by slack, clamp.
-        todo!()
+        if dir[2] >= -1e-6 || origin_mm[2] <= 0.0 {
+            return None;
+        }
+        let t = -origin_mm[2] / dir[2];
+        let hit = [origin_mm[0] + t * dir[0], origin_mm[1] + t * dir[1]];
+        self.desk_to_px([self.camera_mm[0] - hit[0], self.camera_mm[1] + hit[1]], slack_px)
+    }
+
+    /// Desk millimetres -> (monitor, pixel), with `slack_px` tolerance around each monitor.
+    fn desk_to_px(&self, desk: [f32; 2], slack_px: i32) -> Option<(MonitorId, DesktopPoint)> {
+        let mut best: Option<(usize, f32, DesktopPoint)> = None;
+        for (i, m) in self.monitors.iter().enumerate() {
+            let px = (desk[0] - m.origin_mm[0]) / m.mm_per_px[0];
+            let py = (desk[1] - m.origin_mm[1]) / m.mm_per_px[1];
+            let (w, h) = (m.info.width as f32, m.info.height as f32);
+            // Distance outside the rectangle, in px (0 when inside).
+            let out = (-px).max(px - w).max(0.0).max((-py).max(py - h).max(0.0));
+            if out > slack_px as f32 {
+                continue;
+            }
+            let p = DesktopPoint {
+                x: m.info.left + px.clamp(0.0, w - 1.0) as i32,
+                y: m.info.top + py.clamp(0.0, h - 1.0) as i32,
+            };
+            if best.as_ref().is_none_or(|b| out < b.1) {
+                best = Some((i, out, p));
+            }
+        }
+        best.map(|(i, _, p)| (Self::id(i), p))
     }
 
     /// Inverse of `intersect` for calibration targets: desktop pixel -> camera-frame mm.
     pub fn to_mm(&self, p: DesktopPoint) -> Option<(MonitorId, [f32; 3])> {
-        todo!()
+        let id = self.monitor_of(p)?;
+        let m = &self.monitors[id.0 as usize];
+        let desk = [
+            m.origin_mm[0] + (p.x - m.info.left) as f32 * m.mm_per_px[0],
+            m.origin_mm[1] + (p.y - m.info.top) as f32 * m.mm_per_px[1],
+        ];
+        Some((id, [self.camera_mm[0] - desk[0], desk[1] - self.camera_mm[1], 0.0]))
     }
 
     pub fn monitor_of(&self, p: DesktopPoint) -> Option<MonitorId> {
-        todo!()
+        self.monitors
+            .iter()
+            .position(|m| {
+                p.x >= m.info.left && p.x < m.info.left + m.info.width && p.y >= m.info.top && p.y < m.info.top + m.info.height
+            })
+            .map(Self::id)
     }
 
-    /// Calibration target positions: a 3x3 grid per monitor at 10/50/90 % of
-    /// each axis, ordered monitor by monitor, snake order within a monitor so
-    /// consecutive targets are adjacent (shorter saccades, steadier samples).
+    /// 3x3 grid per monitor at 10/50/90 % of each axis, monitor by monitor,
+    /// snake order within a monitor so consecutive targets are adjacent.
     pub fn calibration_targets(&self) -> Vec<DesktopPoint> {
-        todo!()
+        let mut out = Vec::new();
+        for m in &self.monitors {
+            for (row, fy) in [0.1f32, 0.5, 0.9].into_iter().enumerate() {
+                let cols = [0.1f32, 0.5, 0.9];
+                let order: Vec<f32> = if row % 2 == 0 { cols.to_vec() } else { cols.iter().rev().copied().collect() };
+                for fx in order {
+                    out.push(DesktopPoint {
+                        x: m.info.left + (fx * m.info.width as f32) as i32,
+                        y: m.info.top + (fy * m.info.height as f32) as i32,
+                    });
+                }
+            }
+        }
+        out
     }
 
-    /// Approximate pixels per degree of visual angle at the user's distance;
-    /// converts the fixation detector's dispersion threshold from degrees to pixels.
-    pub fn px_per_degree(&self, eye_distance_mm: f32) -> f32 {
-        todo!()
+    /// Pixels per degree of visual angle at the user's distance on `monitor`.
+    pub fn px_per_degree(&self, monitor: MonitorId, eye_distance_mm: f32) -> f32 {
+        let pitch = self.monitors.get(monitor.0 as usize).map_or(FALLBACK_MM_PER_PX, |m| m.mm_per_px[0]);
+        eye_distance_mm.max(200.0) * 1f32.to_radians().tan() / pitch
+    }
+
+    /// Physical pixel pitch of `monitor`, mm.
+    pub fn mm_per_px(&self, monitor: MonitorId) -> f32 {
+        self.monitors.get(monitor.0 as usize).map_or(FALLBACK_MM_PER_PX, |m| m.mm_per_px[0])
+    }
+
+    /// Desktop rectangles (left, top, width, height), in monitor-id order.
+    pub fn rects(&self) -> Vec<(MonitorId, [i32; 4])> {
+        self.monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (Self::id(i), [m.info.left, m.info.top, m.info.width, m.info.height]))
+            .collect()
     }
 
     /// Stable text identity of this layout + mount, for `CalibrationFingerprint`.
-    /// Built from `device_path`, rects and mm sizes, plus the mount.
     pub fn fingerprint(&self) -> String {
-        todo!()
+        let mut s = String::new();
+        for m in &self.monitors {
+            let i = &m.info;
+            s.push_str(&format!(
+                "{}@{},{},{}x{},{:.0}x{:.0}|",
+                i.device_path, i.left, i.top, i.width, i.height, i.width_mm, i.height_mm
+            ));
+        }
+        s.push_str(&format!("cam:{}{:+.0}{:+.0}", self.mount.above_display, self.mount.offset_x_mm, self.mount.offset_y_mm));
+        s
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn two_monitors() -> ScreenLayout {
+        let d = |n: u32, left: i32| DisplayInfo {
+            device_name: format!("\\\\.\\DISPLAY{n}"),
+            device_path: format!("mon{n}"),
+            left,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            width_mm: 530.0,
+            height_mm: 300.0,
+        };
+        ScreenLayout::new(
+            vec![d(1, 0), d(2, 1920)],
+            CameraMount { above_display: "\\\\.\\DISPLAY1".into(), offset_x_mm: 0.0, offset_y_mm: 10.0 },
+        )
+    }
+
+    #[test]
+    fn to_mm_and_intersect_round_trip() {
+        let l = two_monitors();
+        let eye = [30.0, 250.0, 600.0];
+        for p in [DesktopPoint { x: 100, y: 900 }, DesktopPoint { x: 3700, y: 50 }, DesktopPoint { x: 960, y: 540 }] {
+            let (m, t) = l.to_mm(p).unwrap();
+            let dir = [t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]];
+            let (m2, q) = l.intersect(eye, dir, 0).unwrap();
+            assert_eq!(m, m2);
+            assert!((q.x - p.x).abs() <= 1 && (q.y - p.y).abs() <= 1, "{p:?} -> {q:?}");
+        }
+    }
+
+    #[test]
+    fn camera_frame_is_mirrored() {
+        let l = two_monitors();
+        // DISPLAY2 is to the user's right, which is the camera's -x.
+        let (_, t) = l.to_mm(DesktopPoint { x: 2500, y: 0 }).unwrap();
+        assert!(t[0] < 0.0);
+        let (_, t) = l.to_mm(DesktopPoint { x: 960, y: 0 }).unwrap();
+        assert!(t[0].abs() < 1.0 && (t[1] - 10.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn misses_below_the_screens() {
+        let l = two_monitors();
+        assert!(l.intersect([0.0, 0.0, 600.0], [0.0, 1.0, -0.2], 80).is_none());
     }
 }

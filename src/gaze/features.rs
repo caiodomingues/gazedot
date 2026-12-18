@@ -5,33 +5,47 @@
 use super::observation::{EyeObservation, FaceObservation};
 
 /// Feature count, including the bias term. Eye-only on purpose: head pose is
-/// *not* a regression input. Calibration barely excites head rotation (the user
+/// not a regression input. Calibration barely excites head rotation (the user
 /// holds still), so ridge would shrink head weights to ~0 and rotation would go
 /// uncorrected; instead the model predicts eye-in-head angles and composes them
-/// with the measured head rotation geometrically (see `model.rs`).
-/// 6 parameters per output against 18 targets. Changing this function is free
-/// for users: calibrations persist raw observations and are refit at load.
-pub(super) const N: usize = 6;
+/// with the measured head rotation geometrically.
+/// Changing this function is free for users: calibrations persist raw
+/// observations and are refit at load.
+pub(super) const N: usize = 7;
 
-pub(super) type Features = [f32; N];
+pub(super) type Features = [f64; N];
 
-/// Per eye, in an eye-local frame (origin = midpoint of the corners, x along
-/// outer->inner corner, rotated to remove head roll, scaled by corner distance):
-///   u = iris x, v = iris y relative to the lid midline.
-/// Averaging both eyes halves landmark noise; keeping the per-eye difference
-/// (vergence-ish) did not seem worth 2 more features and is left out.
+/// Per eye, in an eye-local frame (origin = midpoint of the corners, axes
+/// rotated by head roll, scaled by corner distance): u = iris x, v = iris y.
+/// Both eyes are averaged, weighted by openness (a squinting eye's iris
+/// landmarks are noisier). Lid aperture rides along because the lids follow
+/// vertical gaze, which the iris alone resolves poorly.
 ///
-/// Layout: [1, u, v, u*u, v*v, u*v]
+/// Layout: [1, u, v, u*u, v*v, u*v, aperture]
 pub(super) fn features(face: &FaceObservation) -> Features {
-    // TODO:
-    //   let (u0, v0) = eye_local(&face.eyes[0], face.head.roll);
-    //   let (u1, v1) = eye_local(&face.eyes[1], face.head.roll);
-    //   weight each eye by its openness (a squinting eye's iris landmarks are noisier)
-    //   u = weighted mean(u0, u1), v = weighted mean(v0, v1)
-    //   assemble array in the documented order
-    todo!()
+    let (sin, cos) = face.head.roll.sin_cos();
+    let mut acc = [0.0f64; 3];
+    let mut weight = 0.0f64;
+    for eye in &face.eyes {
+        let w = f64::from(eye.openness.max(0.02));
+        let (u, v) = eye_local(eye, sin, cos);
+        acc[0] += w * u;
+        acc[1] += w * v;
+        acc[2] += w * f64::from(eye.openness);
+        weight += w;
+    }
+    let (u, v, a) = (acc[0] / weight, acc[1] / weight, acc[2] / weight);
+    [1.0, u, v, u * u, v * v, u * v, a]
 }
 
-fn eye_local(eye: &EyeObservation, roll: f32) -> (f32, f32) {
-    todo!()
+fn eye_local(eye: &EyeObservation, sin: f32, cos: f32) -> (f64, f64) {
+    let mx = (eye.inner_corner.x + eye.outer_corner.x) / 2.0;
+    let my = (eye.inner_corner.y + eye.outer_corner.y) / 2.0;
+    let width = ((eye.inner_corner.x - eye.outer_corner.x).powi(2) + (eye.inner_corner.y - eye.outer_corner.y).powi(2))
+        .sqrt()
+        .max(1.0);
+    let (dx, dy) = (eye.iris_center.x - mx, eye.iris_center.y - my);
+    let u = (dx * cos + dy * sin) / width;
+    let v = (-dx * sin + dy * cos) / width;
+    (f64::from(u), f64::from(v))
 }
