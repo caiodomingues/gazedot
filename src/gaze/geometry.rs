@@ -135,6 +135,22 @@ impl ScreenLayout {
         self.desk_to_px([self.camera_mm[0] - hit[0], self.camera_mm[1] + hit[1]], slack_px)
     }
 
+    /// Where a ray meets the screen plane, in `monitor`'s desktop pixel
+    /// coordinates, extrapolated past its edges (no clamping). Used for
+    /// fitting and validation, where clamping would hide large errors.
+    pub fn plane_px(&self, origin_mm: [f32; 3], dir: [f32; 3], monitor: MonitorId) -> Option<[f64; 2]> {
+        let m = self.monitors.get(monitor.0 as usize)?;
+        if dir[2] >= -1e-6 || origin_mm[2] <= 0.0 {
+            return None;
+        }
+        let t = -origin_mm[2] / dir[2];
+        let desk = [self.camera_mm[0] - (origin_mm[0] + t * dir[0]), self.camera_mm[1] + (origin_mm[1] + t * dir[1])];
+        Some([
+            f64::from(m.info.left) + f64::from((desk[0] - m.origin_mm[0]) / m.mm_per_px[0]),
+            f64::from(m.info.top) + f64::from((desk[1] - m.origin_mm[1]) / m.mm_per_px[1]),
+        ])
+    }
+
     /// Desk millimetres -> (monitor, pixel), with `slack_px` tolerance around each monitor.
     fn desk_to_px(&self, desk: [f32; 2], slack_px: i32) -> Option<(MonitorId, DesktopPoint)> {
         let mut best: Option<(usize, f32, DesktopPoint)> = None;

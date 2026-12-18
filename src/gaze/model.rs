@@ -115,7 +115,7 @@ impl GazeModel {
                 .filter_map(|held| {
                     let train: Vec<usize> = keep.iter().copied().filter(|i| !held.contains(i)).collect();
                     let model = fit_once(&prepared, &train, lambda, layout)?;
-                    let errs: Vec<f32> = held.iter().filter_map(|&i| model.error_px(&prepared[i], layout)).collect();
+                    let errs: Vec<f32> = held.iter().map(|&i| model.error_px(&prepared[i], layout)).collect();
                     Some((prepared[held[0]].monitor, median(errs)?))
                 })
                 .collect();
@@ -192,22 +192,36 @@ impl GazeModel {
     }
 
     fn correct(&self, monitor: MonitorId, p: DesktopPoint, layout: &ScreenLayout) -> DesktopPoint {
-        let Some((_, a)) = self.residual.iter().find(|r| r.0 == monitor) else { return p };
         let Some(rect) = layout.rects().into_iter().find(|r| r.0 == monitor).map(|r| r.1) else { return p };
-        let (cx, cy) = (rect[0] as f64 + rect[2] as f64 / 2.0, rect[1] as f64 + rect[3] as f64 / 2.0);
-        let (u, v) = ((p.x as f64 - cx) / 1000.0, (p.y as f64 - cy) / 1000.0);
-        let x = (a[0][0] * u + a[0][1] * v + a[0][2]) * 1000.0 + cx;
-        let y = (a[1][0] * u + a[1][1] * v + a[1][2]) * 1000.0 + cy;
+        let [x, y] = self.affine(monitor, [p.x as f64, p.y as f64], rect);
         DesktopPoint {
             x: (x as i32).clamp(rect[0] - SLACK_PX, rect[0] + rect[2] - 1 + SLACK_PX),
             y: (y as i32).clamp(rect[1] - SLACK_PX, rect[1] + rect[3] - 1 + SLACK_PX),
         }
     }
 
-    fn error_px(&self, s: &Prepared, layout: &ScreenLayout) -> Option<f32> {
-        let (m, raw) = self.cast(&s.face, layout)?;
-        let p = self.correct(m, raw, layout);
-        Some((((p.x - s.target.x) as f32).powi(2) + ((p.y - s.target.y) as f32).powi(2)).sqrt())
+    fn affine(&self, monitor: MonitorId, p: [f64; 2], rect: [i32; 4]) -> [f64; 2] {
+        let Some((_, a)) = self.residual.iter().find(|r| r.0 == monitor) else { return p };
+        let (cx, cy) = (rect[0] as f64 + rect[2] as f64 / 2.0, rect[1] as f64 + rect[3] as f64 / 2.0);
+        let (u, v) = ((p[0] - cx) / 1000.0, (p[1] - cy) / 1000.0);
+        [(a[0][0] * u + a[0][1] * v + a[0][2]) * 1000.0 + cx, (a[1][0] * u + a[1][1] * v + a[1][2]) * 1000.0 + cy]
+    }
+
+    /// Ray hit on the target's own monitor plane, before the residual, unclamped.
+    fn plane_px(&self, s: &Prepared, layout: &ScreenLayout) -> Option<[f64; 2]> {
+        let (a, b) = self.tangents(&s.x);
+        let d = s.face.head.to_camera([a as f32, b as f32, -1.0]);
+        layout.plane_px(s.face.head.eye_mid_mm, d, s.monitor)
+    }
+
+    /// Unclamped distance to the target; a ray that never meets the plane
+    /// counts as a miss far beyond any acceptable error.
+    fn error_px(&self, s: &Prepared, layout: &ScreenLayout) -> f32 {
+        const MISS_PX: f32 = 10_000.0;
+        let Some(rect) = layout.rects().into_iter().find(|r| r.0 == s.monitor).map(|r| r.1) else { return MISS_PX };
+        let Some(raw) = self.plane_px(s, layout) else { return MISS_PX };
+        let p = self.affine(s.monitor, raw, rect);
+        (((p[0] - f64::from(s.target.x)).powi(2) + (p[1] - f64::from(s.target.y)).powi(2)).sqrt() as f32).min(MISS_PX)
     }
 }
 
@@ -302,11 +316,8 @@ fn fit_once(p: &[Prepared], train: &[usize], lambda: f64, layout: &ScreenLayout)
         let mut b = [nalgebra::Vector3::<f64>::zeros(); 2];
         let mut count = 0.0;
         for &i in train.iter().filter(|&&i| p[i].monitor == m) {
-            let Some((hit, raw)) = model.cast(&p[i].face, layout) else { continue };
-            if hit != m {
-                continue;
-            }
-            let q = nalgebra::Vector3::new((raw.x as f64 - cx) / 1000.0, (raw.y as f64 - cy) / 1000.0, 1.0);
+            let Some(raw) = model.plane_px(&p[i], layout) else { continue };
+            let q = nalgebra::Vector3::new((raw[0] - cx) / 1000.0, (raw[1] - cy) / 1000.0, 1.0);
             a += q * q.transpose();
             b[0] += q * ((p[i].target.x as f64 - cx) / 1000.0);
             b[1] += q * ((p[i].target.y as f64 - cy) / 1000.0);
@@ -344,8 +355,17 @@ pub(crate) mod tests {
     /// A face at `eye` (camera mm) looking at desktop point `target`, with
     /// the iris displaced in proportion to the head-frame gaze tangents.
     pub(crate) fn synthetic_face(layout: &ScreenLayout, eye: [f32; 3], target: DesktopPoint, noise: f32, seed: u32) -> FaceObservation {
+        synthetic_face_turned(layout, eye, 0.0, target, noise, seed)
+    }
+
+    /// As `synthetic_face`, with the head turned `yaw_deg` about the camera's y axis;
+    /// the iris offset follows the gaze direction in the *head* frame.
+    pub(crate) fn synthetic_face_turned(layout: &ScreenLayout, eye: [f32; 3], yaw_deg: f32, target: DesktopPoint, noise: f32, seed: u32) -> FaceObservation {
+        let (sy, cy) = yaw_deg.to_radians().sin_cos();
+        let rotation = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+        let head = HeadPose { rotation, roll: 0.0, eye_mid_mm: eye };
         let (_, t) = layout.to_mm(target).unwrap();
-        let d = [t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]];
+        let d = head.to_head([t[0] - eye[0], t[1] - eye[1], t[2] - eye[2]]);
         let (a, b) = (d[0] / -d[2], d[1] / -d[2]);
         let jitter = |k: u32| {
             let h = (seed.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503))) % 1000;
@@ -365,7 +385,7 @@ pub(crate) mod tests {
         };
         FaceObservation {
             eyes: [eye_at(290.0, 1), eye_at(350.0, 3)],
-            head: HeadPose { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], roll: 0.0, eye_mid_mm: eye },
+            head,
             score: 0.9,
         }
     }
@@ -406,6 +426,18 @@ pub(crate) mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn head_rotation_after_calibration_is_handled_geometrically() {
+        let layout = two_monitors();
+        let model = GazeModel::fit(&calibration(&layout, [0.0, 250.0, 600.0]), &layout).unwrap();
+        for (yaw, target) in [(15.0, DesktopPoint { x: 900, y: 500 }), (-15.0, DesktopPoint { x: 2800, y: 300 })] {
+            let face = synthetic_face_turned(&layout, [20.0, 250.0, 620.0], yaw, target, 0.0, 3);
+            let GazeEstimate::OnScreen { point, .. } = model.estimate(&face, &layout) else { panic!("yaw {yaw}") };
+            let err = (((point.x - target.x).pow(2) + (point.y - target.y).pow(2)) as f32).sqrt();
+            assert!(err < 120.0, "yaw {yaw}: {target:?} -> {point:?}");
         }
     }
 
