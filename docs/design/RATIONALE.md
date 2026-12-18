@@ -53,7 +53,7 @@ log_fps = 10
 sleep_after_min = 20       # away this long with no input: camera off until the next input
 ```
 
-Data lives in `%LOCALAPPDATA%\gazedot\usage.sqlite3`, with three tables: `sessions`, `spans` and `calibrations`. A span is `(start_ms, end_ms, activity ∈ {attending, present, off_screen, away, paused, unavailable}, exe, title)`. Models live in `%LOCALAPPDATA%\gazedot\models`, fetched by `scripts/fetch-models.ps1`.
+Data lives in `%LOCALAPPDATA%\gazedot\usage.sqlite3`, with three tables: `sessions`, `spans` and `calibrations`. A span is `(start_ms, end_ms, activity ∈ {attending, present, off_screen, away, paused, unavailable}, exe, title)`. The two ONNX models are committed under `models/` (converted from Google's MediaPipe bundle by `scripts/convert-models.ps1`) and embedded in the binary.
 
 **Internal call sites.** The types below were derived from these.
 
@@ -223,10 +223,10 @@ Hence the ORT settings:
 - One intra-op and one inter-op thread.
 - **`allow_spinning = 0`.** The default spin-wait burns a core at idle.
 - CPU memory arena off.
-- Models loaded from files whose SHA-256 is pinned by the fetch script and hashed again at load (into the fingerprint). Input and output shapes are checked at load.
+- Models embedded with `include_bytes!`; the landmarker's SHA-256 is computed at load and goes into the calibration fingerprint.
 - Statically linked through `download-binaries`, so no DLL hunting.
 
-RAM estimate: ORT plus models 25-35 MB, MF about 10 MB, binary plus SQLite about 10 MB, for **about 45-60 MB**.
+Measured on the C920 (`gazedot bench`, no face in frame): 49 MB working set after loading both models, 55 MB while streaming; detector pass 2.0 ms p50; process CPU 0.42% of the machine at 30 fps, 0.12% at 10 fps, 0.10% at 5 fps. Camera Frame Server CPU (outside the process) is not yet measured, and the landmarker cost with a face present is still to be measured.
 
 ### Interface depth
 
@@ -260,7 +260,7 @@ Two runners (both Opus) designed independently; a third Opus instance cross-judg
 - **`Unavailable` activity**, distinct from `Paused`.
 - **Fingerprint identity.** Camera by vid:pid + name, monitors by device interface path, landmark model by SHA-256 (replacing a hand-bumped id); newest 5 calibrations kept per fingerprint.
 - **Activity list derived** into a lookup table instead of a hand-synced `CHECK`.
-- **Models as files** with pinned hashes instead of `include_bytes!`.
+- **Model identity by hash.** The landmarker's SHA-256 replaces a hand-bumped id. (Models stayed embedded: once the converted files were committed, separate files only added a path to lose.)
 
 **Fixed in B by the orchestrator:** span wall times derived from one read at open plus a monotonic duration (B derived wall time per event, so a backward NTP jump could break `CHECK(end ≥ start)`); a gap rule for suspends and stalls; EDID read via SetupAPI, not `GetDeviceCaps`; internal inconsistencies (feature count, I-DT vs velocity wording).
 
