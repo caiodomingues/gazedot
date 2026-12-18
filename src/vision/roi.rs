@@ -1,17 +1,12 @@
-//! MediaPipe-style ROI tracking: the detector runs only when there is no
-//! trusted ROI; otherwise the crop is derived from the previous frame's landmarks.
-
 use std::time::Duration;
 
 use super::nets::{Detection, Landmarks, lm};
 
-/// A rotated square in full-frame px.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(super) struct Roi {
     pub cx: f32,
     pub cy: f32,
     pub size: f32,
-    /// Direction of the subject's right-to-left eye line in the frame, radians.
     pub angle: f32,
 }
 
@@ -29,8 +24,6 @@ pub(super) struct RoiTracker {
     last: Option<Roi>,
 }
 
-/// Beyond this gap the previous ROI is not trusted (the head may have moved
-/// more than the crop margin), so the detector runs.
 const MAX_REUSE_GAP: Duration = Duration::from_millis(400);
 
 impl RoiTracker {
@@ -42,8 +35,6 @@ impl RoiTracker {
         if since_last > MAX_REUSE_GAP { None } else { self.last }
     }
 
-    /// Next crop from this frame's landmarks: their bounding box in the
-    /// eye-aligned frame, squared and enlarged.
     pub fn update_from(&mut self, landmarks: &Landmarks) {
         let p = &landmarks.points;
         let (r, l) = (p[lm::RIGHT_EYE_OUTER], p[lm::LEFT_EYE_OUTER]);
@@ -60,7 +51,6 @@ impl RoiTracker {
         let (cu, cv) = ((min_u + max_u) / 2.0, (min_v + max_v) / 2.0);
         let size = (max_u - min_u).max(max_v - min_v) * SCALE;
         let next = Roi { cx: cu * cos - cv * sin, cy: cu * sin + cv * cos, size, angle };
-        // Smoothing size and angle (not the centre) stops crop jitter from feeding landmark jitter.
         self.last = Some(match self.last {
             Some(prev) => Roi { size: 0.7 * prev.size + 0.3 * next.size, angle: 0.7 * prev.angle + 0.3 * next.angle, ..next },
             None => next,

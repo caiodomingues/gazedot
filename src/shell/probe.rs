@@ -1,17 +1,3 @@
-//! "Which top-level window is at this desktop point?" without ever answering
-//! "our own overlay". The dashboard is a normal window and is attributed like any other.
-//!
-//! Primary: `WindowFromPoint` skips layered + WS_EX_TRANSPARENT windows, so
-//! the overlay is invisible to it. Defence in depth (the overlay's styles are
-//! one edit away from breaking this): if the root window's pid is our own,
-//! walk the z-order below it with `GetWindow(GW_HWNDNEXT)` and take the first
-//! visible, non-cloaked (`DWMWA_CLOAKED`), non-own top-level window whose
-//! rect contains the point.
-//!
-//! Never blocks on another process: `GetWindowTextW` on a window of another
-//! process reads the cached caption without sending WM_GETTEXT, so a hung
-//! app cannot stall the loop. No `SendMessage*` anywhere in this module.
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,10 +16,7 @@ const EXE_CACHE: usize = 32;
 const EXE_REVALIDATE_S: u64 = 60;
 
 pub(super) struct WindowProbe {
-    /// The gaze overlay's window, as a raw handle value.
     overlay: isize,
-    /// pid -> image path, move-to-front, 32 entries, entries older than 60 s
-    /// re-validated (pid reuse). Most probes hit: the user looks at a handful of apps.
     exe_cache: Vec<(u32, Arc<str>, Instant)>,
 }
 
@@ -42,10 +25,6 @@ impl WindowProbe {
         WindowProbe { overlay: overlay.0 as isize, exe_cache: Vec::with_capacity(EXE_CACHE) }
     }
 
-    /// Votes over `p` and four points on a circle of `radius_px` around it;
-    /// ties go to the foreground window when it is a candidate, else to the
-    /// centre. On the far monitor the radius is larger, so ambiguous gaze
-    /// defers to focus instead of flickering between tiles.
     pub fn at(&mut self, p: DesktopPoint, radius_px: u16) -> Option<WindowIdentity> {
         let r = i32::from(radius_px);
         let points = [p, DesktopPoint { x: p.x + r, y: p.y }, DesktopPoint { x: p.x - r, y: p.y }, DesktopPoint { x: p.x, y: p.y + r }, DesktopPoint { x: p.x, y: p.y - r }];
@@ -68,7 +47,6 @@ impl WindowProbe {
         Some(tied.swap_remove(i).0)
     }
 
-    /// One point -> resolved root window, skipping our own windows.
     fn root_at(&mut self, p: DesktopPoint) -> Option<WindowIdentity> {
         // SAFETY: window queries only; none sends messages to other processes.
         unsafe {
@@ -95,13 +73,14 @@ impl WindowProbe {
                     exe = self.exe(pid);
                 }
             }
+            // GetWindowTextW reads another process's cached caption without sending WM_GETTEXT,
+            // so a hung app cannot stall the loop.
             let mut title = [0u16; 256];
             let n = GetWindowTextW(root, &mut title) as usize;
             Some(WindowIdentity { hwnd: root.0 as u64, pid, exe, title: String::from_utf16_lossy(&title[..n]) })
         }
     }
 
-    /// First visible, uncloaked top-level window below the overlay that contains `p`.
     fn below_overlay(&self, overlay: HWND, p: DesktopPoint) -> Option<(HWND, u32)> {
         // SAFETY: z-order walk with plain queries.
         unsafe {
@@ -127,8 +106,6 @@ impl WindowProbe {
         }
     }
 
-    /// OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + QueryFullProcessImageNameW.
-    /// Works for elevated processes; protected processes yield "?".
     fn exe(&mut self, pid: u32) -> Arc<str> {
         if let Some(i) = self.exe_cache.iter().position(|e| e.0 == pid && e.2.elapsed().as_secs() < EXE_REVALIDATE_S) {
             let e = self.exe_cache.remove(i);

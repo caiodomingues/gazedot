@@ -1,27 +1,9 @@
-//! Observation -> fixed-length feature vector for the angle regression.
-//! Private to `gaze`: only `model.rs` calls it, so fit and predict can never
-//! use two different feature functions.
-
 use super::observation::{EyeObservation, FaceObservation};
 
-/// Feature count, including the bias term. Eye-only on purpose: head pose is
-/// not a regression input. Head rotation during calibration is whatever the
-/// user needs to reach each target, so it is confounded with target position
-/// and ridge cannot separate the two; instead the model predicts eye-in-head
-/// angles and composes them with the measured head rotation geometrically.
-/// Changing this function is free for users: calibrations persist raw
-/// observations and are refit at load.
 pub(super) const N: usize = 7;
 
 pub(super) type Features = [f64; N];
 
-/// Per eye, in an eye-local frame (origin = midpoint of the corners, axes
-/// rotated by head roll, scaled by corner distance): u = iris x, v = iris y.
-/// Both eyes are averaged, weighted by openness (a squinting eye's iris
-/// landmarks are noisier). Lid aperture rides along because the lids follow
-/// vertical gaze, which the iris alone resolves poorly.
-///
-/// Layout: [1, u, v, u*u, v*v, u*v, aperture]
 pub(super) fn features(face: &FaceObservation) -> Features {
     let (sin, cos) = face.head.roll.sin_cos();
     let mut acc = [0.0f64; 3];

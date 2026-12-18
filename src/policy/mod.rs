@@ -1,21 +1,3 @@
-//! All policy, as one deterministic state machine. No I/O, no clocks, no
-//! Win32 or SQLite types: everything arrives as an `Event` (stamped with
-//! `Now`) and leaves as either an `Effect` (one-shot command) or `Desired`
-//! (declarative target state the shell reconciles toward).
-//!
-//! Two output channels on purpose:
-//! - `Desired` covers everything that is a *state* of the world (dot position,
-//!   calibration target, camera on/off and pacing, Esc registration, next
-//!   wake-up). The shell diffs and applies it, so applying it twice is a
-//!   no-op and missing one application self-heals on the next. Idempotent by
-//!   construction (per make-operations-idempotent).
-//! - `Effect` covers things that happen once (a probe, a row upsert, a
-//!   notification, quitting). Upserts are keyed by (session, seq), so even
-//!   effects are safe to re-apply.
-//!
-//! The shell never decides policy: it does not know what "away" is, how
-//! often to sample, when a span closes, or when calibration advances.
-
 mod calibration;
 mod pacing;
 mod presence;
@@ -27,13 +9,11 @@ use crate::gaze::{CalibrationFingerprint, CalibrationSet, DesktopPoint, FitQuali
 
 pub use usage::{Activity, ActivityKind, SpanRow, WindowIdentity};
 
-/// Milliseconds on the process's monotonic clock (QPC). All durations and
-/// timeouts use this; wall time is only for row timestamps.
+/// Milliseconds on the process's monotonic clock (QPC).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mono(pub u64);
 
 impl Mono {
-    /// Saturating: an "earlier" that is actually later yields zero.
     pub fn since(self, earlier: Mono) -> Duration {
         Duration::from_millis(self.0.saturating_sub(earlier.0))
     }
@@ -43,48 +23,37 @@ impl Mono {
     }
 }
 
-/// Unix epoch milliseconds (UTC). Only ever written to the database.
+/// Unix epoch milliseconds (UTC).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WallMs(pub i64);
 
-/// Stamped by the shell on every event. `input_idle` rides along because it
-/// costs one `GetLastInputInfo` call and several policies read it.
 #[derive(Copy, Clone, Debug)]
 pub struct Now {
     pub mono: Mono,
     pub wall: WallMs,
-    /// Time since the last keyboard/mouse input, session-wide.
     pub input_idle: Duration,
 }
 
-/// Row id of the `sessions` table; one per process run. Spans are keyed (session, seq).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SessionId(pub i64);
 
-/// Validated policy knobs (from `config`). Defaults in RATIONALE.md, "Usage".
 #[derive(Clone, Debug)]
 pub struct CoreConfig {
     pub switch_dwell: Duration,
     pub off_screen_dwell: Duration,
     pub away_after: Duration,
-    /// Face lost but input within this window => `Present`, not `Away` (leaning out of frame, looking down at notes).
     pub input_grace: Duration,
     pub checkpoint_every: Duration,
     pub dot_fps: u32,
     pub log_fps: u32,
     pub reacquire_fps: u32,
-    /// Away for this long (no face, no input) closes the camera until the next input.
     pub sleep_after: Duration,
     pub dot_visible_on_start: bool,
 }
 
-/// Everything the shell can tell the core.
 #[derive(Debug)]
 pub enum Event {
-    /// Startup and every WM_DISPLAYCHANGE / camera change. The shell has
-    /// already looked up the stored calibration for `fingerprint` (I/O), the
-    /// core fits it (pure). Replaces the whole environment: a model can never
-    /// outlive the layout it was fit against.
+    /// Startup and every display or camera change, carrying the stored calibration for `fingerprint`.
     Environment {
         layout: ScreenLayout,
         fingerprint: CalibrationFingerprint,
@@ -92,8 +61,7 @@ pub enum Event {
     },
     /// One processed camera frame. `captured` is the delivery time on `Mono`.
     Frame { captured: Mono, observation: Observation },
-    /// The camera could not be opened, is held by another app, or reported an
-    /// error mid-stream. Logged as `Unavailable`, never as `Away`.
+    /// The camera could not be opened, is held by another app, or reported an error mid-stream.
     CameraFailed,
     /// Answer to `Effect::Probe`. `None` only when nothing resolvable is under
     /// the point (secure desktop, UAC prompt); the desktop and taskbar are windows too.
@@ -101,17 +69,13 @@ pub enum Event {
     /// Nothing happened, but `Desired::wake_at` passed.
     Tick,
     User(UserAction),
-    /// Session lock, suspend, console display off. Each has its own on/off.
     Pause(PauseReason, bool),
     /// WM_ENDSESSION or process exit: close the open span now; the shell applies
     /// the resulting effects synchronously before returning.
     Shutdown,
-    /// The dashboard opened, closed, or toggled its camera preview. The
-    /// preview keeps the camera streaming fast enough to watch.
     Dashboard { open: bool, preview: bool },
 }
 
-/// From hotkeys and the tray menu alike; the shell maps both to this one enum.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UserAction {
     ToggleDot,
@@ -121,8 +85,6 @@ pub enum UserAction {
     Quit,
 }
 
-/// Paused iff any reason is active. A set, not a single state, so "locked
-/// while user-paused" unwinds correctly in any order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PauseReason {
     User,
@@ -133,23 +95,18 @@ pub enum PauseReason {
 
 #[derive(Debug)]
 pub enum Effect {
-    /// Ask "what top-level window is the user looking at?"; the shell answers
-    /// with `Event::WindowAt` immediately. `radius_px` is the calibrated error on
-    /// that monitor: the shell votes over the centre and four points on that
-    /// circle, ties going to the foreground window.
+    /// The shell answers with `Event::WindowAt` before the next event. `radius_px` is the
+    /// calibrated error on that monitor.
     Probe { at: DesktopPoint, radius_px: u16 },
     Persist(StoreOp),
     Notify(Notice),
-    /// Every finished calibration run, accepted or not: the shell keeps the
-    /// raw samples of the last run outside the database, for diagnosis.
     RecordCalibration(CalibrationSet),
     Quit,
 }
 
-/// The only writes the database ever receives from policy. Each is idempotent.
 #[derive(Debug)]
 pub enum StoreOp {
-    /// Insert-or-replace by (session, seq). Used for open, checkpoint and close alike.
+    /// Insert-or-replace by (session, seq).
     UpsertSpan(SpanRow),
     /// Insert-or-replace keyed by the set's fingerprint.
     SaveCalibration(CalibrationSet),
@@ -163,36 +120,27 @@ pub enum Notice {
     CameraUnavailable,
 }
 
-/// Declarative target state. Derived from `Core`'s fields on demand, never stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Desired {
     pub overlay: OverlayView,
     pub camera: CameraDemand,
     /// Latest moment the shell must deliver `Event::Tick` if nothing else arrives.
     pub wake_at: Option<Mono>,
-    /// Register Esc as a global hotkey (calibration only; a global Esc otherwise would eat the key system-wide).
     pub escape_cancels: bool,
 }
 
-/// Gaze lens radius bounds, physical px: below the minimum it reads as a
-/// precise dot it is not; above the maximum it covers too much to be useful.
 pub const LENS_RADIUS_PX: (u16, u16) = (60, 300);
 
-/// What the single overlay window shows. One window, three looks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayView {
     Hidden,
-    /// Filtered gaze point drawn as a soft lens whose radius is the calibrated
-    /// error on that monitor, so its size says how far to trust it; `alpha`
-    /// scales with confidence.
     Dot { at: DesktopPoint, radius_px: u16, alpha: f32 },
-    /// Calibration target; `progress` 0..1 drives the shrinking ring.
+    /// `progress` is 0..=1.
     Target { at: DesktopPoint, progress: f32 },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CameraDemand {
-    /// Device released (LED off).
     Off,
     /// Stream at the lowest native rate >= `fps` and keep exactly one read
     /// pending, so every delivered frame is fresh; process one frame in
@@ -201,9 +149,6 @@ pub enum CameraDemand {
     Stream { fps: u32, process_every: u8 },
 }
 
-/// The calibrated world: layout + optional model fitted *against that layout*.
-/// Replaced wholesale by `Event::Environment`, which is what makes "model
-/// outlives its layout" unrepresentable.
 struct Environment {
     layout: ScreenLayout,
     fingerprint: CalibrationFingerprint,
@@ -231,27 +176,20 @@ pub struct Core {
     last_now: Now,
 }
 
-/// Read-only view for the dashboard. Cheap to build; nothing here is policy.
 #[derive(Clone, Debug)]
 pub struct CoreStatus {
     pub paused: bool,
     pub dot_visible: bool,
     pub calibrated: bool,
-    /// (current target, target count) while calibrating.
     pub calibrating: Option<(usize, usize)>,
     pub phase: &'static str,
-    /// Filtered gaze point and confidence, whether or not the dot is shown.
     pub gaze: Option<(DesktopPoint, f32)>,
     pub activity: Option<Activity>,
     pub quality: Option<FitQuality>,
-    /// Result of the last calibration attempt in this run.
     pub last_fit: Option<Result<FitQuality, String>>,
     pub camera: CameraDemand,
 }
 
-/// While no frames drive `SpanLog` (paused, away, camera down), the core
-/// wakes this often to keep the open span confirmed; must stay well under
-/// `usage::MAX_GAP`.
 const HOLD_TICK: Duration = Duration::from_secs(1);
 
 impl Core {
@@ -273,15 +211,6 @@ impl Core {
         }
     }
 
-    /// The only way state changes. Appends effects to `out` (caller-owned, reused
-    /// across calls so the hot path does not allocate).
-    ///
-    /// Invariants maintained here:
-    /// - Exactly one span is open at any time after the first event (`SpanLog`).
-    /// - While paused or calibrating, usage records `Activity::Paused`; gaze
-    ///   samples never reach `SpanLog`, so calibration staring can't be logged as app usage.
-    /// - Every `Effect::Probe` is answered before the next event (shell contract),
-    ///   so at most one probe is outstanding.
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Vec<Effect>) {
         self.last_now = now;
         let mut quitting = false;
@@ -371,7 +300,6 @@ impl Core {
                 self.finish_calibration(samples, out);
             }
         }
-        // Single place, so no branch above can forget it.
         if self.paused.any() || matches!(self.mode, Mode::Calibrating(_)) {
             self.usage.observe(now, Activity::Paused, now.mono, out);
         } else if let Some(t) = self.camera_failed_at {
@@ -394,8 +322,7 @@ impl Core {
         radius.clamp(LENS_RADIUS_PX.0, LENS_RADIUS_PX.1)
     }
 
-    /// Pure function of current fields (time-dependent parts use the `Now` of
-    /// the last handled event); cheap enough to call after every event.
+    /// Time-dependent parts use the `Now` of the last handled event.
     pub fn desired(&self) -> Desired {
         let now = self.last_now;
         let overlay = match &self.mode {
@@ -426,8 +353,6 @@ impl Core {
         Desired {
             overlay,
             camera,
-            // A deadline already handled (a Tick ran at or after it) must not keep the loop awake;
-            // HOLD_TICK covers every state that still needs periodic attention.
             wake_at: wake.into_iter().filter(|t| *t > now.mono).min(),
             escape_cancels: matches!(self.mode, Mode::Calibrating(_)),
         }
@@ -470,7 +395,6 @@ impl Core {
         }
     }
 
-    /// The fitted model's per-monitor error radius, for the dashboard.
     pub fn radii(&self) -> Vec<(crate::gaze::MonitorId, u16)> {
         self.env.as_ref().and_then(|e| e.calibration.as_ref()).map(|(_, m)| m.radii().to_vec()).unwrap_or_default()
     }
@@ -502,9 +426,6 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    //! Core tests are scripts of (Now, Event) pairs; assertions are on emitted
-    //! effects and `desired()`. No camera, no window, no database.
-
     use std::sync::Arc;
 
     use super::*;
@@ -527,7 +448,6 @@ mod tests {
         }
     }
 
-    /// `idle_ms`: time since the last input, as of `ms`.
     fn t(ms: u64, idle_ms: u64) -> Now {
         Now { mono: Mono(ms), wall: WallMs(1_700_000_000_000 + ms as i64), input_idle: Duration::from_millis(idle_ms) }
     }
@@ -543,7 +463,6 @@ mod tests {
         WindowIdentity { hwnd: 42, pid: 7, exe: Arc::from("C:\\chrome.exe"), title: "Docs".into() }
     }
 
-    /// Feeds an event and answers every probe with `window`, as the shell does.
     fn feed(core: &mut Core, now: Now, e: Event, window: &WindowIdentity, spans: &mut Vec<SpanRow>) {
         let mut out = Vec::new();
         core.handle(now, e, &mut out);
@@ -661,7 +580,6 @@ mod tests {
         feed(&mut core, t(0, 0), environment(true), &chrome(), &mut spans);
         feed(&mut core, t(1, 0), Event::CameraFailed, &chrome(), &mut spans);
         for ms in (0..30_000).step_by(100) {
-            // Face gone but typing: present, never away; plus a camera that failed long ago.
             feed(&mut core, t(ms, 50), Event::Frame { captured: Mono(ms), observation: Observation::NoFace }, &chrome(), &mut spans);
             let d = core.desired();
             assert!(d.wake_at.is_none_or(|w| w > Mono(ms)), "wake_at {:?} at {ms}", d.wake_at);

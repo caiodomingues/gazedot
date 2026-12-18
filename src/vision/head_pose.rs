@@ -1,19 +1,7 @@
-//! Landmarks -> head rotation and 3D eye position (camera frame, mm).
-//!
-//! Rotation: an orthonormal frame built from the landmarks' own 3D positions
-//! (eye corners and cheeks for x, forehead to chin for y). It is not an
-//! absolute head pose (no canonical model), but it is consistent from frame
-//! to frame, which is all the per-user calibration needs.
-//! Translation: the iris diameter is anatomically ~11.7 mm with low variance
-//! across adults, so depth z = fx * 11.7 / iris_px.
-
 use crate::gaze::HeadPose;
 
 use super::nets::{Landmarks, lm};
 
-/// Pinhole intrinsics derived from the camera's nominal field of view. Errors
-/// here scale depth uniformly; the per-user fit absorbs that because the
-/// user's distance is roughly the same during calibration and use.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Intrinsics {
     pub fx: f32,
@@ -53,7 +41,6 @@ fn norm(a: V3) -> V3 {
     scale(a, 1.0 / n)
 }
 
-/// Iris diameter in px: mean of its horizontal and vertical contour spans.
 pub(super) fn iris_diameter_px(p: &[[f32; 3]], iris: [usize; 5]) -> f32 {
     let d = |a: usize, b: usize| ((p[a][0] - p[b][0]).powi(2) + (p[a][1] - p[b][1]).powi(2)).sqrt();
     (d(iris[1], iris[3]) + d(iris[2], iris[4])) / 2.0

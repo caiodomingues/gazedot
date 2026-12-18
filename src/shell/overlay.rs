@@ -1,20 +1,3 @@
-//! The single overlay window: a small sprite-sized layered window that is
-//! moved, never a full-screen surface that is repainted.
-//!
-//! Window: WS_POPUP with WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
-//! WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. Layered + transparent makes it
-//! invisible to hit testing (click-through, and skipped by `WindowFromPoint`);
-//! tool window keeps it off the taskbar and Alt-Tab; no-activate means it
-//! never steals focus. `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
-//! keeps it out of screenshots and screen shares.
-//!
-//! Cost model: while the gaze rests, one `UpdateLayeredWindow` call per frame
-//! with `hdcSrc = NULL` (position + constant alpha only, no pixels uploaded);
-//! pixels are rendered only when the sprite changes (lens radius step, target
-//! progress, DPI). After a gaze shift the lens trails a liquid tail that is
-//! re-rendered every frame until it has drained back into the circle, about
-//! 0.3 s.
-
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
@@ -27,50 +10,35 @@ use windows::core::w;
 use crate::gaze::DesktopPoint;
 use crate::policy::OverlayView;
 
-/// Validated from config.
 #[derive(Clone, Debug)]
 pub struct OverlayStyle {
-    /// Calibration target centre.
     pub dot_rgb: [u8; 3],
-    /// Scales the gaze lens.
     pub dot_opacity: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpriteKey {
-    /// Radius quantised to `LENS_STEP` px so a drifting radius rarely re-renders.
     Lens { radius_step: u16, dpi: u32 },
-    /// Progress quantised to 32 steps so the ring re-renders at most 32 times per target.
     Target { dpi: u32, progress_step: u8 },
 }
 
-/// Largest sprite edge: the widest lens with its longest tail and shadow.
-/// The DIB is allocated once at this size (~4 MB).
 const SURFACE: i32 = (crate::policy::LENS_RADIUS_PX.1 as f32 * (2.0 + TAIL_MAX_RADII)) as i32 + 128;
 const LENS_STEP: u16 = 10;
-/// Time constant of the tail chasing the lens, seconds.
 const TAIL_TAU_S: f32 = 0.09;
-/// The tail never stretches further than this many radii behind the lens.
 const TAIL_MAX_RADII: f32 = 1.2;
-/// Below this tail length, in radii, the lens is drawn as the cached circle.
-/// Reading saccades and filter drift stay under it, so the per-frame render
-/// (a few ms for the largest lens) runs only after real gaze shifts.
 const TAIL_SETTLED_RADII: f32 = 0.12;
 const TARGET_RADIUS: f32 = 22.0;
 
 pub(super) struct Overlay {
     hwnd: HWND,
     style: OverlayStyle,
-    /// What is on screen now; `show` diffs against it.
     shown: OverlayView,
     sprite: Option<(SpriteKey, i32)>,
-    /// Where the lens tail is, and when it last moved.
     tail: Option<([f32; 2], Instant)>,
     surface: Surface,
     last_topmost_assert: Instant,
 }
 
-/// 32bpp premultiplied top-down DIB section selected into a memory DC.
 struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -91,6 +59,7 @@ impl Overlay {
                 ..Default::default()
             };
             RegisterClassExW(&class);
+            // WS_EX_LAYERED | WS_EX_TRANSPARENT makes the window click-through and invisible to WindowFromPoint.
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("gazedot.overlay"),
@@ -135,7 +104,6 @@ impl Overlay {
         }
     }
 
-    /// Idempotent: same view => no calls.
     pub fn show(&mut self, view: &OverlayView) {
         if *view == self.shown && self.tail_settled() {
             return;
@@ -187,9 +155,6 @@ impl Overlay {
         }
     }
 
-    /// Advances the tail toward `at`. While it lags visibly behind, renders
-    /// the stretched lens and returns its window origin and size; once it
-    /// has caught up, returns None and the cached circle is used.
     fn render_tail(&mut self, at: DesktopPoint, radius: f32, dpi: u32) -> Option<(POINT, (i32, i32))> {
         let head = [at.x as f32, at.y as f32];
         let now = Instant::now();
@@ -226,7 +191,6 @@ impl Overlay {
         Some((POINT { x: x0 as i32, y: y0 as i32 }, (w, h)))
     }
 
-    /// One `UpdateLayeredWindow`; uploads the surface's top-left `size` only when `fresh`.
     fn present(&mut self, top_left: POINT, size: (i32, i32), fresh: bool, alpha: f32) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -252,7 +216,6 @@ impl Overlay {
         }
     }
 
-    /// Draws the sprite into the surface; returns its edge in px.
     fn render(&mut self, key: SpriteKey) -> i32 {
         // SAFETY: `bits` covers SURFACE*SURFACE u32s for the life of the DIB.
         let px = unsafe { std::slice::from_raw_parts_mut(self.surface.bits, (SURFACE * SURFACE) as usize) };
@@ -270,7 +233,7 @@ impl Overlay {
     }
 }
 
-/// Writes one premultiplied pixel.
+/// UpdateLayeredWindow with AC_SRC_ALPHA requires premultiplied alpha.
 fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
     let a = a.clamp(0.0, 1.0);
     if a > 0.0 {
@@ -279,27 +242,18 @@ fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
     }
 }
 
-/// Halo reach outside the lens, px at 100% scale.
 const LENS_PAD: f32 = 28.0;
 
-/// A glass lens: clear inside except a thin sheen along the edge, a rim lit
-/// toward the top-left, and outside a diffuse light halo over a soft shadow,
-/// so it reads on light and dark backgrounds. With a tail it becomes a teardrop: the lens circle
-/// at `head` joined by tangent lines to a smaller circle at `tail`, so a gaze
-/// shift leaves one continuous liquid stroke that drains back into the lens.
-/// Strengths are drawn full; `OverlayStyle::dot_opacity` scales the whole window.
 fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius: f32, scale: f32) {
     let (ax, ay) = (tail[0] - head[0], tail[1] - head[1]);
     let h = ax.hypot(ay);
     let (ux, uy) = if h > 1e-3 { (ax / h, ay / h) } else { (0.0, 1.0) };
-    // Tail radius shrinks with length; r1 - r2 < h keeps the shape convex.
     let r2 = radius - (0.55 * radius).min(0.6 * h);
     let rim = 1.6 * scale;
     let feather = 1.5 * scale;
     for y in 0..size.1 {
         for x in 0..size.0 {
             let (px_, py_) = (x as f32 + 0.5 - head[0], y as f32 + 0.5 - head[1]);
-            // Into the shape's frame: v along head->tail, u across it.
             let (u, v) = ((px_ * uy - py_ * ux).abs(), px_ * ux + py_ * uy);
             let d = uneven_capsule(u, v, radius, r2, h);
             let (gx, gy) = (px_, py_);
@@ -311,7 +265,6 @@ fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius
                 let rim_a = coverage(rim - (depth - rim).abs()) * (0.5 + 0.5 * light);
                 put(px, x, y, [255.0; 3], (sheen + rim_a).min(1.0));
             } else {
-                // Light halo composited over a shadow ring, premultiplied.
                 let glow = 0.38 * (-d / (11.0 * scale)).exp() * (0.6 + 0.4 * light);
                 let shade = 0.30 * (-((d - 3.0 * scale) / (4.0 * scale)).powi(2)).exp();
                 let a = glow + shade * (1.0 - glow);
@@ -324,8 +277,6 @@ fn lens(px: &mut [u32], size: (i32, i32), head: [f32; 2], tail: [f32; 2], radius
     }
 }
 
-/// Signed distance to two circles (radius `r1` at the origin, `r2` at
-/// distance `h` along +v) joined by their outer tangents; `u` is |across|.
 fn uneven_capsule(u: f32, v: f32, r1: f32, r2: f32, h: f32) -> f32 {
     if h < 1e-3 {
         return u.hypot(v) - r1;
@@ -342,8 +293,6 @@ fn uneven_capsule(u: f32, v: f32, r1: f32, r2: f32, h: f32) -> f32 {
     }
 }
 
-/// A ring shrinking toward a fixed centre point: the eye follows the ring
-/// in, and the centre stays the target.
 fn target(px: &mut [u32], progress: f32, scale: f32, rgb: [u8; 3]) -> i32 {
     let size = ((TARGET_RADIUS * 2.0 * scale).ceil() as i32 + 6).min(SURFACE);
     let c = size as f32 / 2.0;
@@ -390,7 +339,6 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Win32::Fo
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Anti-aliasing: signed distance inside an edge (px) -> alpha.
 fn coverage(inside: f32) -> f32 {
     (inside + 0.5).clamp(0.0, 1.0)
 }

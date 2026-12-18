@@ -1,17 +1,3 @@
-//! Gaze math. Pure: no I/O, no clocks, no Win32 types.
-//!
-//! Owns: what one camera frame *says* about the face (`Observation`), how that
-//! maps to a point on the physical screens (`GazeModel` over `ScreenLayout`),
-//! and the identity under which a calibration stays valid
-//! (`CalibrationFingerprint`).
-//!
-//! Method (see RATIONALE.md, "Gaze method"): eye-only landmark features
-//! regressed to *eye-in-head gaze angles*, not pixels. The measured head
-//! rotation turns that into a camera-frame ray, cast from the measured 3D eye
-//! position onto the physical monitor planes; a small per-monitor affine then
-//! absorbs geometry error. Head rotation and translation are therefore
-//! handled by geometry instead of being learned from 18 still-head points.
-
 mod features;
 mod filter;
 mod geometry;

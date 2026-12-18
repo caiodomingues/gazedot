@@ -1,19 +1,10 @@
-//! `gazedot-cli`: measurement and reporting tools around the tracker library.
-//! The tracker itself runs inside the dashboard app (app/src-tauri).
-
 use gazedot::{config, report, shell, store, vision};
 use std::path::PathBuf;
 
 enum Command {
-    /// Print a usage summary from the database (read-only, safe while the app runs: WAL).
     Report { day: Option<String>, top: usize },
-    /// Measure capture cost per camera rate (and, once vision runs, per tier).
     Bench { seconds: u64 },
-    /// Run vision on one raw 640x480 YUY2 file and print what it found;
-    /// `--out` writes a PPM with the landmarks drawn.
     VisionCheck { input: PathBuf, out: Option<PathBuf> },
-    /// Fit a calibration run (the newest, or FILE) and report its errors;
-    /// with `--against`, also score that fit on another run.
     CalibEval { input: Option<PathBuf>, against: Option<PathBuf> },
 }
 
@@ -21,7 +12,6 @@ fn parse_args() -> anyhow::Result<Command> {
     parse(std::env::args().skip(1))
 }
 
-/// Hand-rolled: three verbs do not justify an argument-parsing dependency.
 fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
     let args: Vec<String> = args.collect();
     let value = |flag: &str| -> anyhow::Result<Option<&str>> {
@@ -64,7 +54,7 @@ fn parse(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let paths = config::Paths::resolve()?; // %APPDATA%\gazedot\config.toml, %LOCALAPPDATA%\gazedot\usage.sqlite3
+    let paths = config::Paths::resolve()?;
     let cfg = config::Config::load_or_default(&paths.config_file)?;
 
     match parse_args()? {

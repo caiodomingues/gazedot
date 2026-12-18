@@ -1,15 +1,8 @@
-//! Global hotkeys via `RegisterHotKey` on the control window.
-//!
-//! One table (`HotkeyBindings::chords`) defines both registration and
-//! dispatch: the hotkey id is the index into it, so a binding cannot be
-//! registered without also being dispatched, or vice versa.
-
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_ESCAPE};
 
 use crate::policy::UserAction;
 
-/// A parsed chord such as "Ctrl+Alt+G". MOD_NOREPEAT is always added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
     pub modifiers: u32,
@@ -31,7 +24,7 @@ impl std::fmt::Display for Chord {
 }
 
 impl Chord {
-    /// Accepts Ctrl / Alt / Shift / Win + one key (A-Z, 0-9, F1-F24). Errors name the bad token.
+    /// Accepts Ctrl / Alt / Shift / Win + one key (A-Z, 0-9, F1-F24).
     pub fn parse(s: &str) -> Result<Self, String> {
         const MOD_ALT: u32 = 0x1;
         const MOD_CONTROL: u32 = 0x2;
@@ -84,9 +77,6 @@ mod tests {
     }
 }
 
-/// Validated from config; defaults Ctrl+Alt+G / Ctrl+Alt+C / Ctrl+Alt+P.
-/// What a global hotkey does. Opening the dashboard is a UI concern, so it
-/// never reaches `Core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     User(UserAction),
@@ -108,8 +98,7 @@ pub(super) struct Hotkeys {
 }
 
 impl Hotkeys {
-    /// Registers every chord; returns the ones another app already holds
-    /// (those stay unbound, the rest work).
+    /// Returns the chords another app already holds; those stay unbound.
     pub fn register(hwnd: HWND, bindings: HotkeyBindings) -> (Self, Vec<(HotkeyAction, Chord)>) {
         let mut failed = Vec::new();
         for (id, (action, chord)) in bindings.chords.iter().enumerate() {

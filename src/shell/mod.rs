@@ -1,24 +1,3 @@
-//! The imperative shell: every Win32 / Media Foundation / SQLite call, and
-//! the one loop that drives `policy::Core`.
-//!
-//! Threads:
-//! - **Engine thread** (spawned by the dashboard app, which keeps the main
-//!   thread for its window and tray). Owns *all* mutable tracking state:
-//!   `Core`, `Vision` (ORT sessions run inline here), `Store`, `Overlay`,
-//!   `Camera`, `WindowProbe`, hotkeys. Nothing here is `Sync`; nothing needs a lock.
-//! - **Media Foundation callback thread** (MF's work queue, not ours). Runs
-//!   only `OnReadSample`, which boxes the sample and `PostMessageW`s the box
-//!   to the control window. Ownership moves through the message.
-//! - **UI side** talks to the engine through `EngineHandle`: commands go in
-//!   over a channel plus a wake-up message; status and preview come out
-//!   through `Shared`, two single-slot mailboxes the UI polls. The engine never
-//!   waits on the UI.
-//!
-//! Worst-case loop stall per frame (budget: frame-to-dot < 100 ms): vision
-//! 4-7 ms (reacquire), probe < 0.1 ms (cache hit) / ~0.1 ms (miss), store
-//! upsert < 1 ms (WAL, no fsync), overlay update < 0.2 ms; about 8 ms
-//! against a 33 ms frame interval at 30 fps.
-
 mod camera;
 mod control;
 mod hotkeys;
@@ -44,24 +23,17 @@ pub use hotkeys::{Chord, HotkeyAction, HotkeyBindings};
 pub use overlay::OverlayStyle;
 pub use system::{SingleInstance, attach_parent_console};
 
-/// Messages window procedures hand to the loop. Window procs translate and
-/// enqueue; they never touch `App` (except through the urgent hook, see `control.rs`).
 pub(crate) enum ShellMsg {
     Frame(camera::Delivery),
-    /// WM_HOTKEY id; mapped to an action by `Hotkeys::action_for`, which owns the id table.
     Hotkey(i32),
-    /// Commands are waiting in the UI channel.
     Ui,
     ShowDashboard,
     User(UserAction),
     Pause(PauseReason, bool),
     DisplaysChanged,
-    /// Raised by `reconcile` when opening/streaming fails; delivered as `Event::CameraFailed`
-    /// on the next loop turn (not recursively from inside `feed`).
     CameraFailed,
 }
 
-/// From the dashboard and the tray.
 #[derive(Clone, Copy, Debug)]
 pub enum UiCommand {
     User(UserAction),
@@ -76,18 +48,16 @@ pub trait UiSink: Send + Sync + 'static {
     fn stopped(&self, error: Option<String>);
 }
 
-/// What the UI reads. Each slot holds only the latest value.
 #[derive(Default)]
 pub struct Shared {
     pub status: Mutex<EngineStatus>,
-    /// Encoded by `encode_preview`; taken (not cloned) by the reader.
+    /// In the `encode_preview` wire format.
     pub preview: Mutex<Option<Vec<u8>>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct EngineStatus {
     pub camera: Option<String>,
-    /// "off", or the native rate and processing ratio.
     pub camera_state: String,
     pub paused: bool,
     pub dot_visible: bool,
@@ -128,7 +98,6 @@ pub struct WindowInfo {
 #[derive(Clone, Debug, Serialize)]
 pub struct MonitorInfo {
     pub id: u8,
-    /// left, top, width, height in desktop px.
     pub rect: [i32; 4],
     pub radius_px: Option<u16>,
 }
@@ -154,7 +123,6 @@ impl EngineHandle {
         &self.shared
     }
 
-    /// Waits for the engine thread to finish (after `UserAction::Quit`).
     pub fn join(&mut self) {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -192,7 +160,6 @@ pub fn signal_running_instance() -> bool {
     }
 }
 
-/// The current monitor layout with the configured camera mount, as the engine builds it.
 pub fn screen_layout(mount: crate::gaze::CameraMount) -> ScreenLayout {
     ScreenLayout::new(system::displays(), mount)
 }
@@ -255,9 +222,6 @@ fn run_engine(
     Ok(())
 }
 
-/// Everything the loop owns. Field order = drop order: camera stops before
-/// vision unloads, hotkeys unregister while the control window still exists,
-/// store closes last.
 struct App {
     camera: camera::Camera,
     vision: crate::vision::Vision,
@@ -278,7 +242,6 @@ struct App {
     sink: Arc<dyn UiSink>,
     hotkey_labels: Vec<(String, String)>,
     calibration_dump: std::path::PathBuf,
-    /// Kept apart from `notice` so later notices do not hide it.
     hotkey_notice: Option<String>,
     preview: bool,
     face: Option<f32>,
@@ -353,11 +316,6 @@ impl App {
         })
     }
 
-    /// The single entry point into policy. Hands the event to the core, then
-    /// executes effects in order, then reconciles `Desired`.
-    ///
-    /// Shell contract (relied on by `Core`): every `Effect::Probe` is
-    /// answered with `Event::WindowAt` before any other event is fed.
     fn feed(&mut self, event: Event) {
         let now = self.clock.now();
         self.core.handle(now, event, &mut self.effects);
@@ -400,8 +358,6 @@ impl App {
         self.reconcile();
     }
 
-    /// Apply `Desired`. Every step is a diff against what is already applied,
-    /// so calling this after every event costs nothing when nothing changed.
     fn reconcile(&mut self) {
         let d = self.core.desired();
         self.overlay.show(&d.overlay);
@@ -448,8 +404,6 @@ impl App {
         }
     }
 
-    /// One camera delivery: lock buffer -> vision -> core. The frame borrow
-    /// ends inside this function; the sample is released on return.
     fn on_frame(&mut self, d: camera::Delivery) {
         let now = self.clock.now();
         let locked = match self.camera.take(d) {
@@ -480,7 +434,6 @@ impl App {
         self.feed(Event::Frame { captured: now.mono, observation });
     }
 
-    /// Runs once per loop turn. Returns true when the loop should end.
     fn after_turn(&mut self) -> bool {
         self.drain_ui();
         let now = self.clock.now();
@@ -494,7 +447,6 @@ impl App {
         self.quit
     }
 
-    /// Milliseconds until `wake_at`, capped so the dashboard's figures refresh once a second.
     fn wait_timeout(&self) -> u32 {
         let now = self.clock.now().mono;
         let until = self.wake_at.map_or(1000, |t| t.0.saturating_sub(now.0));
@@ -554,7 +506,6 @@ impl App {
         self.last_publish = Instant::now();
     }
 
-    /// Sent messages that must act before the window procedure returns.
     fn urgent(&mut self, u: &control::Urgent) {
         match u {
             control::Urgent::Suspend => self.feed(Event::Pause(PauseReason::Suspended, true)),
@@ -562,9 +513,6 @@ impl App {
         }
     }
 
-    /// I/O half of an environment change: enumerate displays, build the
-    /// layout, compute the fingerprint, look up a stored calibration for it.
-    /// The pure half (fit, accept/reject) happens in `Core`.
     fn environment_event(&mut self) -> Event {
         let layout = ScreenLayout::new(system::displays(), self.camera_mount.clone());
         self.rects = layout.rects();
@@ -585,8 +533,6 @@ impl App {
 }
 
 impl Drop for App {
-    /// Normal exit path (Quit): `Core` already emitted the closing upsert; here
-    /// the camera is released (LED off) and the session row gets `ended_ms`.
     fn drop(&mut self) {
         let _ = self.camera.reconcile(&crate::policy::CameraDemand::Off);
         let _ = self.store.end_session(self.session, self.clock.now().wall);
@@ -629,9 +575,6 @@ fn notice_text(n: &Notice) -> String {
     }
 }
 
-/// Preview wire format, little-endian: u16 width, u16 height, u16 landmark
-/// count, u16 zero, then width*height luma bytes, then count (x, y) f32 pairs
-/// in preview pixels. Half resolution: enough to judge landmark fit.
 fn encode_preview(frame: &crate::vision::Frame<'_>, landmarks: Option<&[[f32; 3]]>) -> Vec<u8> {
     let (w, h) = (frame.width() / 2, frame.height() / 2);
     let n = landmarks.map_or(0, <[_]>::len);
@@ -651,10 +594,6 @@ fn encode_preview(frame: &crate::vision::Frame<'_>, landmarks: Option<&[[f32; 3]
     out
 }
 
-/// `gazedot bench`: streams the camera at each logging-relevant native rate
-/// for `seconds`, runs vision on every frame, and prints delivered fps, vision
-/// time per frame, face detection rate, the estimated eye distance, process
-/// CPU (share of the whole machine) and working set.
 pub fn bench(cfg: &Config, seconds: u64) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
@@ -663,6 +602,7 @@ pub fn bench(cfg: &Config, seconds: u64) -> anyhow::Result<()> {
 
     use crate::gaze::Observation;
 
+    // SAFETY: plain initialisation calls; this thread does nothing with COM or MF before them.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;

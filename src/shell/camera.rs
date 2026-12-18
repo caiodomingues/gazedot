@@ -1,15 +1,3 @@
-//! Media Foundation capture, streaming at a negotiated native rate.
-//!
-//! The source reader runs in asynchronous mode (`MF_SOURCE_READER_ASYNC_CALLBACK`).
-//! Exactly one `ReadSample` is pending while open: it is re-issued as soon as a
-//! delivery is taken, so the reader never queues frames and every delivery is
-//! the newest one. The callback only posts the result to the control window.
-//!
-//! Format: `vision::CAPTURE` (YUY2 640x480) at the lowest native rate >= the
-//! demanded fps, with converters disabled so no hidden decode or colour
-//! conversion runs. Frames are processed one in `process_every`; the rest are
-//! released without being locked.
-
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -21,7 +9,6 @@ use crate::vision::{CAPTURE, CaptureSpec, Frame, PixelFormat};
 
 use super::control::WM_APP_FRAME;
 
-/// What the MF thread hands over, moved through `PostMessageW` as a raw `Box`.
 pub(crate) struct Delivery {
     status: HRESULT,
     stream_flags: u32,
@@ -46,7 +33,6 @@ pub(crate) enum CameraError {
 
 struct NativeMode {
     media_type: IMFMediaType,
-    /// Frames per second, rounded down (7.5 fps reads as 7).
     fps: u32,
 }
 
@@ -56,10 +42,8 @@ enum State {
         source: IMFMediaSource,
         reader: IMFSourceReader,
         modes: Vec<NativeMode>,
-        /// Index into `modes` currently set.
         mode: usize,
         process_every: u8,
-        /// Deliveries since open, for `process_every`.
         seq: u64,
     },
 }
@@ -76,8 +60,6 @@ pub(crate) struct DeviceInfo {
 }
 
 impl DeviceInfo {
-    /// USB `vid:pid` parsed from the symbolic link plus the friendly name.
-    /// Unlike the symbolic link it survives moving the camera to another port.
     pub fn identity(&self) -> String {
         let link = self.symbolic_link.to_ascii_lowercase();
         let field = |key: &str| link.split(key).nth(1).map(|s| s.chars().take(4).collect::<String>());
@@ -89,8 +71,7 @@ impl DeviceInfo {
 }
 
 impl Camera {
-    /// Enumerates devices but does not open one: the LED stays off until frames are wanted.
-    /// MF must already be started on this thread's apartment.
+    /// Media Foundation must already be started on this thread's apartment.
     pub fn new(notify: HWND, name_filter: Option<&str>) -> Self {
         let device = match find_device(name_filter) {
             Ok(d) => d,
@@ -106,7 +87,6 @@ impl Camera {
         self.device.as_ref()
     }
 
-    /// Native rate currently streaming, if open.
     pub fn native_fps(&self) -> Option<u32> {
         match &self.state {
             State::Open { modes, mode, .. } => Some(modes[*mode].fps),
@@ -114,8 +94,6 @@ impl Camera {
         }
     }
 
-    /// Make the device match `demand`. Idempotent: an unchanged demand does nothing.
-    /// Opening and changing the native rate block for up to a few hundred ms.
     pub fn reconcile(&mut self, demand: &CameraDemand) -> Result<(), CameraError> {
         match *demand {
             CameraDemand::Off => {
@@ -145,6 +123,7 @@ impl Camera {
                             self.open()?;
                             if let State::Open { reader, modes, mode, process_every: pe, .. } = &mut self.state {
                                 *pe = process_every.max(1);
+                                // SAFETY: the reader and media type belong to the stream just opened on this thread.
                                 unsafe {
                                     reader.SetCurrentMediaType(
                                         MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
@@ -162,9 +141,6 @@ impl Camera {
         }
     }
 
-    /// Accept a delivery and immediately re-issue `ReadSample`. `Ok(None)` for
-    /// stream ticks, frames skipped by `process_every`, and deliveries that
-    /// arrive after the camera was closed.
     pub fn take(&mut self, d: Delivery) -> Result<Option<LockedFrame>, CameraError> {
         let State::Open { reader, process_every, seq, .. } = &mut self.state else {
             return Ok(None);
@@ -220,6 +196,7 @@ impl Camera {
         if let State::Open { source, reader, .. } = std::mem::replace(&mut self.state, State::Closed) {
             drop(reader);
             // Shutting the source down releases the device (LED off) now rather than at final release.
+            // SAFETY: the source is owned here and no reader references it after the drop above.
             unsafe {
                 let _ = source.Shutdown();
             }
@@ -233,12 +210,10 @@ impl Drop for Camera {
     }
 }
 
-/// Lowest native rate >= `fps`, else the fastest. `modes` is sorted ascending by fps.
 fn pick_mode(modes: &[NativeMode], fps: u32) -> usize {
     modes.iter().position(|m| m.fps >= fps).unwrap_or(modes.len() - 1)
 }
 
-/// YUY2 640x480 native types, one per distinct rate, ascending.
 unsafe fn native_modes(reader: &IMFSourceReader) -> Result<Vec<NativeMode>, CameraError> {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut modes: Vec<NativeMode> = Vec::new();
@@ -303,7 +278,6 @@ unsafe fn allocated_string(a: &IMFActivate, key: &GUID) -> Option<String> {
     }
 }
 
-/// A locked sample buffer. `frame()` borrows it; `Drop` unlocks.
 pub(crate) struct LockedFrame {
     buffer: IMFMediaBuffer,
     two_d: Option<IMF2DBuffer>,
@@ -350,6 +324,7 @@ impl LockedFrame {
 
 impl Drop for LockedFrame {
     fn drop(&mut self) {
+        // SAFETY: the buffer was locked in `lock` through the same interface and is unlocked once.
         unsafe {
             let _ = match &self.two_d {
                 Some(t) => t.Unlock2D(),

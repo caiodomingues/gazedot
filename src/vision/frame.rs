@@ -1,11 +1,6 @@
-//! A borrowed view of one camera frame. The bytes belong to a locked Media
-//! Foundation buffer owned by the shell; the borrow ends before the buffer is
-//! unlocked, so frames are never copied and never outlive their sample.
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// 4:2:2 packed Y0 U Y1 V. Chosen over MJPEG: no decode cost, and the C920
-    /// offers it at 640x480@30 within USB 2.0 bandwidth.
+    /// 4:2:2 packed Y0 U Y1 V.
     Yuy2,
 }
 
@@ -19,8 +14,6 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// Validates that `bytes` covers every row and that stride ≥ the format's
-    /// minimum; invalid buffers are rejected here, not in preprocessing.
     pub fn new(bytes: &'a [u8], width: u32, height: u32, stride: usize, format: PixelFormat) -> Option<Self> {
         let row = match format {
             PixelFormat::Yuy2 => width as usize * 2,
@@ -42,7 +35,6 @@ impl<'a> Frame<'a> {
         sum as f32 / n.max(1) as f32
     }
 
-    /// Luma at an integer pixel (clamped to the frame).
     #[inline]
     pub fn luma(&self, x: i32, y: i32) -> u8 {
         let x = x.clamp(0, self.width as i32 - 1) as usize;
@@ -59,9 +51,6 @@ impl<'a> Frame<'a> {
         self.height
     }
 
-    /// Bilinear RGB sample at a sub-pixel position (used by the crop warp).
-    /// Values in 0..=1. Chroma is shared by pixel pairs, so it is sampled at
-    /// the nearest pair while luma is interpolated.
     #[inline]
     pub(super) fn rgb_at(&self, x: f32, y: f32) -> [f32; 3] {
         let x0 = x.floor();

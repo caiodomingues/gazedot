@@ -251,7 +251,6 @@ function drawPreview(buf: ArrayBuffer) {
     canvas.height = h * 2;
   }
   const g = canvas.getContext("2d")!;
-  // Mirror, so the preview moves like a mirror does.
   g.setTransform(-1, 0, 0, 1, canvas.width, 0);
   g.imageSmoothingEnabled = true;
   g.drawImage(off, 0, 0, canvas.width, canvas.height);

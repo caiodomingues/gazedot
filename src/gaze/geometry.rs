@@ -1,45 +1,29 @@
-//! Physical screen geometry in the camera frame, and the virtual-desktop pixel
-//! space the overlay and `WindowFromPoint` live in.
-//!
-//! Assumption (configurable via `CameraMount`): all monitors are coplanar in
-//! the z = 0 plane, the camera lens sits on that plane above one monitor. Real
-//! setups angle the side monitor inward; `GazeModel`'s per-monitor residual
-//! affine absorbs that, so geometry only has to be roughly right.
-
 use serde::{Deserialize, Serialize};
 
 /// A point in virtual-desktop *physical* pixels (the process is per-monitor
 /// DPI aware v2, so these equal what `WindowFromPoint`/`SetWindowPos` take).
-/// For this machine: x in 0..3840, y in 0..1080.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DesktopPoint {
     pub x: i32,
     pub y: i32,
 }
 
-/// Index into `ScreenLayout::monitors`. Only constructed by `ScreenLayout`,
-/// so a `MonitorId` from one layout cannot silently address another layout
-/// after a display change: the core drops the model (and its ids) whenever
-/// the layout changes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MonitorId(pub(crate) u8);
 
-/// One point of a calibration run.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CalibrationTarget {
     pub monitor: MonitorId,
     pub at: DesktopPoint,
-    /// Measures the fit instead of training it (see `CalibrationSample::validation`).
     pub validation: bool,
 }
 
-/// What the shell reads from Windows for one monitor. Domain type, no HMONITOR.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
-    /// `\\.\DISPLAY1` etc. Matches `CameraMount::above_display`; not stable enough to fingerprint.
+    /// `\\.\DISPLAY1` etc.; not stable enough to fingerprint.
     pub device_name: String,
     /// Monitor device interface path (`EnumDisplayDevicesW` with
-    /// `EDD_GET_DEVICE_INTERFACE_NAME`): identifies the physical monitor, so it goes in the fingerprint.
+    /// `EDD_GET_DEVICE_INTERFACE_NAME`); identifies the physical monitor.
     pub device_path: String,
     pub left: i32,
     pub top: i32,
@@ -51,10 +35,9 @@ pub struct DisplayInfo {
     pub height_mm: f32,
 }
 
-/// Where the camera sits. Validated from config; defaults: on display 1, centred, 10 mm above the edge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraMount {
-    pub above_display: String, // device name, e.g. "\\\\.\\DISPLAY1"
+    pub above_display: String,
     pub offset_x_mm: f32,
     pub offset_y_mm: f32,
 }
@@ -62,36 +45,22 @@ pub struct CameraMount {
 #[derive(Debug)]
 struct Monitor {
     info: DisplayInfo,
-    /// Top-left corner of the active area in desk millimetres (x to the
-    /// user's right, y down, origin at the anchor monitor's top-left).
     origin_mm: [f32; 2],
-    /// mm per physical pixel along x and y.
     mm_per_px: [f32; 2],
 }
 
-/// Immutable once built. Rebuilt (never mutated) on WM_DISPLAYCHANGE.
-///
-/// Camera frame: +x image right (the user's LEFT, since the camera faces the
-/// user), +y down, +z toward the user. The screens lie in z = 0. A desk point
-/// (x_d, y_d) is at camera (cam_x - x_d, y_d - cam_y, 0).
+/// Camera frame: +x image right (the user's left), +y down, +z toward the user;
+/// the screens lie in z = 0.
 #[derive(Debug)]
 pub struct ScreenLayout {
     monitors: Vec<Monitor>,
     mount: CameraMount,
-    /// Camera lens position in desk millimetres.
     camera_mm: [f32; 2],
 }
 
-/// 24" 1080p pixel pitch, used when a monitor reports no physical size.
 const FALLBACK_MM_PER_PX: f32 = 0.2767;
 
 impl ScreenLayout {
-    /// Monitors are laid out edge to edge as their pixel rectangles are,
-    /// using the anchor monitor's pitch for the gaps between them. The camera
-    /// sits `mount.offset_y_mm` above the top edge of `mount.above_display`,
-    /// `offset_x_mm` right of its centre. Calibration absorbs errors in all of
-    /// this: a wrong offset shifts every hit by the same amount, which the
-    /// per-monitor affine removes.
     pub fn new(displays: Vec<DisplayInfo>, mount: CameraMount) -> Self {
         let pitch = |d: &DisplayInfo| {
             if d.width_mm > 0.0 && d.height_mm > 0.0 {
@@ -130,11 +99,7 @@ impl ScreenLayout {
         (0..self.monitors.len()).map(Self::id)
     }
 
-    /// Intersects a gaze ray with the screen plane. Returns the monitor hit
-    /// and the desktop pixel, or `None` when the ray misses every monitor
-    /// (keyboard, phone): that is `OffScreen`, not an error. Up to `slack_px`
-    /// outside a monitor still counts as on it (clamped), because 2-4 degrees
-    /// of error near an edge is normal.
+    /// `None` when the ray misses every monitor. Up to `slack_px` outside a monitor counts as on it, clamped.
     pub fn intersect(&self, origin_mm: [f32; 3], dir: [f32; 3], slack_px: i32) -> Option<(MonitorId, DesktopPoint)> {
         if dir[2] >= -1e-6 || origin_mm[2] <= 0.0 {
             return None;
@@ -144,9 +109,7 @@ impl ScreenLayout {
         self.desk_to_px([self.camera_mm[0] - hit[0], self.camera_mm[1] + hit[1]], slack_px)
     }
 
-    /// Where a ray meets the screen plane, in `monitor`'s desktop pixel
-    /// coordinates, extrapolated past its edges (no clamping). Used for
-    /// fitting and validation, where clamping would hide large errors.
+    /// In `monitor`'s desktop pixels, extrapolated past its edges without clamping.
     pub fn plane_px(&self, origin_mm: [f32; 3], dir: [f32; 3], monitor: MonitorId) -> Option<[f64; 2]> {
         let m = self.monitors.get(monitor.0 as usize)?;
         if dir[2] >= -1e-6 || origin_mm[2] <= 0.0 {
@@ -160,14 +123,12 @@ impl ScreenLayout {
         ])
     }
 
-    /// Desk millimetres -> (monitor, pixel), with `slack_px` tolerance around each monitor.
     fn desk_to_px(&self, desk: [f32; 2], slack_px: i32) -> Option<(MonitorId, DesktopPoint)> {
         let mut best: Option<(usize, f32, DesktopPoint)> = None;
         for (i, m) in self.monitors.iter().enumerate() {
             let px = (desk[0] - m.origin_mm[0]) / m.mm_per_px[0];
             let py = (desk[1] - m.origin_mm[1]) / m.mm_per_px[1];
             let (w, h) = (m.info.width as f32, m.info.height as f32);
-            // Distance outside the rectangle, in px (0 when inside).
             let out = (-px).max(px - w).max(0.0).max((-py).max(py - h).max(0.0));
             if out > slack_px as f32 {
                 continue;
@@ -183,7 +144,7 @@ impl ScreenLayout {
         best.map(|(i, _, p)| (Self::id(i), p))
     }
 
-    /// Inverse of `intersect` for calibration targets: desktop pixel -> camera-frame mm.
+    /// Desktop pixel -> camera-frame mm.
     pub fn to_mm(&self, p: DesktopPoint) -> Option<(MonitorId, [f32; 3])> {
         let id = self.monitor_of(p)?;
         let m = &self.monitors[id.0 as usize];
@@ -203,8 +164,6 @@ impl ScreenLayout {
             .map(Self::id)
     }
 
-    /// 3x3 grid per monitor at 10/50/90 % of each axis, monitor by monitor,
-    /// snake order within a monitor so consecutive targets are adjacent.
     pub fn calibration_targets(&self) -> Vec<CalibrationTarget> {
         let mut out = Vec::new();
         for (i, m) in self.monitors.iter().enumerate() {
@@ -216,7 +175,6 @@ impl ScreenLayout {
                     out.push(CalibrationTarget { monitor: Self::id(i), at: at(fx, fy), validation: false });
                 }
             }
-            // Between the grid points, never on them, so they test interpolation.
             for (fx, fy) in [(0.24f32, 0.7f32), (0.5, 0.3), (0.76, 0.7)] {
                 out.push(CalibrationTarget { monitor: Self::id(i), at: at(fx, fy), validation: true });
             }
@@ -224,18 +182,15 @@ impl ScreenLayout {
         out
     }
 
-    /// Pixels per degree of visual angle at the user's distance on `monitor`.
     pub fn px_per_degree(&self, monitor: MonitorId, eye_distance_mm: f32) -> f32 {
         let pitch = self.monitors.get(monitor.0 as usize).map_or(FALLBACK_MM_PER_PX, |m| m.mm_per_px[0]);
         eye_distance_mm.max(200.0) * 1f32.to_radians().tan() / pitch
     }
 
-    /// Physical pixel pitch of `monitor`, mm.
     pub fn mm_per_px(&self, monitor: MonitorId) -> f32 {
         self.monitors.get(monitor.0 as usize).map_or(FALLBACK_MM_PER_PX, |m| m.mm_per_px[0])
     }
 
-    /// Desktop rectangles (left, top, width, height), in monitor-id order.
     pub fn rects(&self) -> Vec<(MonitorId, [i32; 4])> {
         self.monitors
             .iter()
@@ -244,7 +199,6 @@ impl ScreenLayout {
             .collect()
     }
 
-    /// Stable text identity of this layout + mount, for `CalibrationFingerprint`.
     pub fn fingerprint(&self) -> String {
         let mut s = String::new();
         for m in &self.monitors {
@@ -296,7 +250,6 @@ pub(crate) mod tests {
     #[test]
     fn camera_frame_is_mirrored() {
         let l = two_monitors();
-        // DISPLAY2 is to the user's right, which is the camera's -x.
         let (_, t) = l.to_mm(DesktopPoint { x: 2500, y: 0 }).unwrap();
         assert!(t[0] < 0.0);
         let (_, t) = l.to_mm(DesktopPoint { x: 960, y: 0 }).unwrap();

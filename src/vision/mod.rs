@@ -1,14 +1,3 @@
-//! One camera frame in, one `gaze::Observation` out.
-//!
-//! Owns: the two ONNX models, the ROI tracker (detector only when tracking is
-//! lost), preprocessing straight from YUY2, and head pose / eye depth
-//! estimation. Callers see one method, `observe`; which model ran, crop
-//! geometry and tensor layout never leave this module.
-//!
-//! Runs on the owner (loop) thread. Budget per call: ~2-4 ms when tracking
-//! (landmarker only), ~4-7 ms when reacquiring (detector + landmarker), to be
-//! measured by `--stats` (see RATIONALE.md, "CPU budget validation").
-
 mod frame;
 mod head_pose;
 mod nets;
@@ -21,8 +10,6 @@ pub use frame::{Frame, PixelFormat};
 
 use crate::gaze::{EyeObservation, FaceObservation, Observation, Px2};
 
-/// Capture format the shell must negotiate. Derived here because only vision
-/// knows what it can preprocess; the shell asks instead of choosing.
 pub const CAPTURE: CaptureSpec = CaptureSpec { width: 640, height: 480, format: PixelFormat::Yuy2 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -36,23 +23,17 @@ pub struct Vision {
     nets: nets::Nets,
     roi: roi::RoiTracker,
     intrinsics: head_pose::Intrinsics,
-    /// Reused input tensors; `observe` does not allocate after the first call.
     scratch: preprocess::Scratch,
-    /// SHA-256 (hex) of the landmark model; part of `CalibrationFingerprint`.
     landmark_model_sha256: String,
-    /// All 478 landmarks of the last frame that had a face, in frame px; for the preview.
     last: Option<Box<[[f32; 3]; nets::N_LANDMARKS]>>,
 }
 
-/// Below this presence probability the landmarks are not a face.
 const MIN_PRESENCE: f32 = 0.5;
 
-/// C920 horizontal field of view in its 4:3 modes, degrees. Only scales depth
-/// (see `head_pose::Intrinsics`).
+/// C920 horizontal field of view in its 4:3 modes, degrees.
 const CAMERA_HFOV_DEG: f32 = 64.0;
 
 impl Vision {
-    /// Builds both ONNX Runtime sessions from the embedded models.
     pub fn load() -> anyhow::Result<Self> {
         let (nets, landmark_model_sha256) = nets::Nets::load()?;
         Ok(Vision {
@@ -69,9 +50,6 @@ impl Vision {
         &self.landmark_model_sha256
     }
 
-    /// `since_last` is the gap since the previous processed frame; beyond
-    /// 400 ms the previous ROI is not trusted and the detector runs.
-    /// Landmarks of the last observed face, `None` if the last frame had none.
     pub fn last_landmarks(&self) -> Option<&[[f32; 3]]> {
         self.last.as_deref().map(|p| &p[..])
     }
@@ -137,14 +115,11 @@ fn eye(p: &[[f32; 3]], outer: usize, inner: usize, upper: usize, lower: usize, i
     }
 }
 
-/// `gazedot vision-check`: one still frame through the full pipeline, with
-/// checks that hold for any adult face regardless of camera intrinsics.
 pub fn check_file(input: &std::path::Path, out: Option<&std::path::Path>) -> anyhow::Result<()> {
     let bytes = std::fs::read(input)?;
     let (w, h) = (CAPTURE.width, CAPTURE.height);
     let frame = Frame::new(&bytes, w, h, w as usize * 2, frame::PixelFormat::Yuy2).ok_or_else(|| anyhow::anyhow!("not a {w}x{h} YUY2 frame"))?;
     let mut vision = Vision::load()?;
-    // Second pass runs from the tracked ROI instead of the detector.
     for pass in ["detector", "tracked ROI"] {
         match vision.observe(&frame, Duration::from_millis(33)) {
             Observation::NoFace => println!("{pass}: no face"),

@@ -1,31 +1,8 @@
-//! Span coalescing: a stream of timestamped activity samples in, a small
-//! number of idempotent `UpsertSpan` rows out.
-//!
-//! Invariants:
-//! - Exactly one span is open after the first sample. Spans tile time with
-//!   no gaps and no overlaps within a session: each new span starts exactly
-//!   where the previous one ends.
-//! - Every row ever emitted for a span carries the same (session, seq) key,
-//!   so open / checkpoint / close are the same upsert with a later `end`.
-//!   Re-applying any of them is a no-op; a crash leaves the last checkpoint,
-//!   which is a valid (merely shorter) span. Startup needs no repair pass.
-//! - A switch commits only after the candidate has held for its dwell; the
-//!   committed span is backdated to when the candidate *began*, so dwell
-//!   adds no error to durations, only latency to the commit. `began` is
-//!   clamped to the open span's `last_confirmed`: a re-probe that finds a new
-//!   title must not retroactively claim time already confirmed for the old one.
-//! - `end >= start` by construction: a span's wall start is read once when it
-//!   opens (clamped to the previous span's end) and its end is that start plus
-//!   a monotonic duration. Wall-clock jumps (NTP, DST) never produce a negative span.
-//! - Samples more than `MAX_GAP` apart (suspend, stalled loop) close the open
-//!   span at its last confirmed time instead of bridging the gap.
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Effect, Mono, Now, SessionId, StoreOp, WallMs};
 
-/// What the user was doing. Stored as `activity` + nullable window columns.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Activity {
     /// Gaze fixated on a top-level window.
@@ -42,8 +19,6 @@ pub enum Activity {
     Unavailable,
 }
 
-/// The activity names, in one list. The schema's CHECK constraint and the
-/// report's per-activity totals are tested/derived against `ALL`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ActivityKind {
     Attending,
@@ -55,11 +30,9 @@ pub enum ActivityKind {
 }
 
 impl ActivityKind {
-    /// The only list of activities. `store` derives its lookup table from it.
     pub const ALL: [ActivityKind; 6] =
         [Self::Attending, Self::Present, Self::OffScreen, Self::Away, Self::Paused, Self::Unavailable];
 
-    /// The stored name. `store` writes exactly this; nothing else spells it.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Attending => "attending",
@@ -85,15 +58,10 @@ impl Activity {
     }
 }
 
-/// A top-level window as seen by the probe. Equality (span continuity) is on
-/// (hwnd, pid, title): a title change splits the span (browser tab, document
-/// switch) because that is the "window" granularity the log promises.
 #[derive(Clone, Debug)]
 pub struct WindowIdentity {
-    /// Opaque root HWND value; only used for equality, never stored.
     pub hwnd: u64,
     pub pid: u32,
-    /// Full image path (shared: the probe caches it per pid). "?" if inaccessible.
     pub exe: Arc<str>,
     pub title: String,
 }
@@ -105,7 +73,6 @@ impl PartialEq for WindowIdentity {
 }
 
 impl Activity {
-    /// Same span continues.
     fn continues(&self, other: &Activity) -> bool {
         match (self, other) {
             (Activity::Attending(a), Activity::Attending(b)) => a == b,
@@ -113,8 +80,6 @@ impl Activity {
         }
     }
 
-    /// How long a candidate must hold before it replaces the open span.
-    /// Away and Present are already debounced upstream; Paused and Unavailable are facts.
     fn dwell(&self, switch: Duration, off_screen: Duration) -> Duration {
         match self {
             Activity::Attending(_) => switch,
@@ -137,7 +102,6 @@ struct Open {
     seq: u32,
     activity: Activity,
     start: Mono,
-    /// Read once at open; `end = start_wall + (t - start)`.
     start_wall: WallMs,
     last_confirmed: Mono,
 }
@@ -152,9 +116,7 @@ const MAX_GAP: Duration = Duration::from_secs(5);
 
 pub(super) struct SpanLog {
     session: SessionId,
-    /// End of the last closed span; the next span's wall start is clamped to it.
     last_end_wall: WallMs,
-    /// Monotonic end of the last closed span: no later span may start before it.
     floor: Mono,
     next_seq: u32,
     open: Option<Open>,
@@ -179,8 +141,6 @@ impl SpanLog {
         }
     }
 
-    /// Feed one sample. `began` is when this activity actually started
-    /// (fixation start, first face-less frame), `now` is when we learned it.
     pub fn observe(&mut self, now: Now, activity: Activity, began: Mono, out: &mut Vec<Effect>) {
         if let Some(o) = &self.open {
             if now.mono.since(o.last_confirmed) > MAX_GAP {
@@ -216,8 +176,6 @@ impl SpanLog {
         }
     }
 
-    /// Re-emit the open span with `end = now` if `every` has elapsed. This is
-    /// the crash-safety bound: at most `every` of usage is lost on a hard kill.
     pub fn checkpoint_if_due(&mut self, now: Now, every: Duration, out: &mut Vec<Effect>) {
         if self.open.is_some() && now.mono >= self.next_checkpoint(every) {
             self.emit(now.mono, out);
@@ -225,7 +183,6 @@ impl SpanLog {
         }
     }
 
-    /// Activity of the open span.
     pub fn current(&self) -> Option<&Activity> {
         self.open.as_ref().map(|o| &o.activity)
     }
@@ -234,8 +191,6 @@ impl SpanLog {
         self.last_checkpoint.plus(every)
     }
 
-    /// Final upsert with `end = now`. Idempotent: a second close re-emits the same row.
-    /// The span stays open so a later Shutdown after Quit is harmless.
     pub fn close(&mut self, now: Now, out: &mut Vec<Effect>) {
         self.emit(now.mono, out);
     }
@@ -300,7 +255,6 @@ mod tests {
             .collect()
     }
 
-    /// Last row per seq, i.e. what the database holds after applying every upsert.
     fn table(out: &[Effect]) -> Vec<SpanRow> {
         let mut t: Vec<SpanRow> = Vec::new();
         for r in rows(out) {
@@ -349,7 +303,6 @@ mod tests {
         let mut out = Vec::new();
         log.observe(now(0), win("a"), Mono(0), &mut out);
         log.observe(now(2000), win("a"), Mono(0), &mut out);
-        // A re-probe of the same fixation finds a new title; its fixation began at 0.
         log.observe(now(2700), win("a2"), Mono(0), &mut out);
         let t = table(&out);
         assert_eq!(t.len(), 2);

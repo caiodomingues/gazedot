@@ -1,19 +1,12 @@
-//! `gazedot-cli calib-eval`: why a calibration run fits badly, and whether a
-//! model change helps. Leave-one-target-out within one run flatters nothing
-//! but is noisy on 18-24 targets; scoring a fit from one run on another run
-//! (`--against`) is the comparison to trust.
-
 use std::fmt::Write;
 
 use super::*;
 
-/// Head rotation as (yaw, pitch) of the head's z axis, degrees.
 fn yaw_pitch(face: &FaceObservation) -> (f32, f32) {
     let z = face.head.to_camera([0.0, 0.0, 1.0]);
     (z[0].atan2(z[2]).to_degrees(), z[1].atan2(z[2]).to_degrees())
 }
 
-/// Per-target (monitor, [dx, dy] px).
 type TargetErrors = Vec<(MonitorId, [f32; 2])>;
 
 fn mean_std(v: &[f32]) -> (f32, f32) {
@@ -119,7 +112,6 @@ pub fn report(set: &CalibrationSet, against: Option<&CalibrationSet>, layout: &S
 }
 
 impl GazeModel {
-    /// Median (dx, dy) of one target's samples, corrected prediction minus target, unclamped.
     fn signed_error(&self, target: &[usize], p: &[Prepared], layout: &ScreenLayout) -> Option<[f32; 2]> {
         let mon = p[*target.first()?].monitor;
         let rect = layout.rects().into_iter().find(|r| r.0 == mon)?.1;

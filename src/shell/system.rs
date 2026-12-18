@@ -1,5 +1,3 @@
-//! Small OS facts: clock, displays, single instance, console, process stats.
-
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError};
@@ -13,7 +11,6 @@ use windows::core::HSTRING;
 use crate::gaze::DisplayInfo;
 use crate::policy::{Mono, Now, WallMs};
 
-/// QPC-based monotonic clock + wall clock + input idleness, sampled together.
 pub(super) struct Clock {
     qpc_freq: i64,
     qpc_origin: i64,
@@ -32,6 +29,7 @@ impl Clock {
 
     pub fn now(&self) -> Now {
         let mut qpc = 0i64;
+        // SAFETY: writes one i64 through a valid pointer.
         unsafe {
             let _ = QueryPerformanceCounter(&mut qpc);
         }
@@ -46,7 +44,6 @@ impl Clock {
     }
 }
 
-/// Time since the last keyboard or mouse input in this session.
 pub(super) fn input_idle() -> Duration {
     let mut lii = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: plain out-struct with its size set.
@@ -60,7 +57,6 @@ pub(super) fn input_idle() -> Duration {
     }
 }
 
-/// Total CPU time used by this process so far, and its working set in bytes.
 pub(super) fn process_usage() -> (Duration, usize) {
     // SAFETY: pseudo-handle of the current process; out-structs sized correctly.
     unsafe {
@@ -78,8 +74,7 @@ pub(super) fn process_usage() -> (Duration, usize) {
     }
 }
 
-/// Every monitor in physical pixels (the calling thread must be per-monitor
-/// DPI aware v2) with its physical size from EDID.
+/// Physical pixels only if the calling thread is per-monitor DPI aware v2.
 pub(super) fn displays() -> Vec<DisplayInfo> {
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -165,9 +160,6 @@ fn edid_size_mm(device_path: &str) -> Option<(f32, f32)> {
     (buf[21] > 0 && buf[22] > 0).then(|| (f32::from(buf[21]) * 10.0, f32::from(buf[22]) * 10.0))
 }
 
-/// Named mutex `Local\gazedot`. Second instance: returns an error the caller
-/// turns into a silent exit (and, if `--calibrate` was passed, a tray
-/// message to the running instance is out of scope).
 pub struct SingleInstance {
     _handle: windows::Win32::Foundation::HANDLE,
 }
@@ -188,6 +180,7 @@ impl SingleInstance {
 
 impl Drop for SingleInstance {
     fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and closed once.
         unsafe {
             let _ = CloseHandle(self._handle);
         }
@@ -196,13 +189,12 @@ impl Drop for SingleInstance {
 
 /// `windows_subsystem = "windows"` has no console; CLI verbs borrow the parent's.
 pub fn attach_parent_console() {
-    // Fails when double-clicked: there is nowhere to print, which is fine.
+    // SAFETY: no arguments besides a constant; failure (no parent console) is ignored.
     unsafe {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
 }
 
-/// Rolling once-a-second figures for the dashboard.
 pub(super) struct Metrics {
     window_start: Mono,
     frames: u32,
@@ -235,7 +227,6 @@ impl Metrics {
         self.vision_us += vision.as_micros() as u64;
     }
 
-    /// Rolls the window when a second has passed; true when the figures changed.
     pub fn roll(&mut self, now: Mono) -> bool {
         let elapsed = now.since(self.window_start);
         if elapsed < Duration::from_secs(1) {

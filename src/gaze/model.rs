@@ -1,10 +1,3 @@
-//! The per-user calibrated mapping: Observation -> on-screen point.
-//!
-//! Single source of truth: the persisted `CalibrationSet` (raw samples +
-//! fingerprint). `GazeModel` is *derived* by `fit` every time it is needed
-//! (startup, display change, end of calibration). It is never stored, so
-//! there is no "model file out of sync with samples" state.
-
 use serde::{Deserialize, Serialize};
 
 pub mod diagnose;
@@ -13,21 +6,16 @@ use super::features::{self, Features, N};
 use super::geometry::{DesktopPoint, MonitorId, ScreenLayout};
 use super::observation::FaceObservation;
 
-/// Identity under which a calibration is valid. Any field differing means the
-/// calibration does not apply (it is kept in the store, keyed by this, so
-/// re-docking to a known setup restores it without recalibrating).
+/// Identity under which a calibration is valid: any differing field means it does not apply.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CalibrationFingerprint {
-    /// `ScreenLayout::fingerprint()`: monitor device paths, rects, physical sizes, camera mount.
     pub layout: String,
     /// USB vid:pid + friendly name, not the symbolic link: moving the camera
     /// to another USB port must not invalidate the calibration.
     pub camera: String,
     pub frame_width: u32,
     pub frame_height: u32,
-    /// SHA-256 of the landmark model file, computed when it is loaded. A
-    /// different model places landmarks differently, so raw observations are
-    /// not comparable; hashing makes that impossible to forget.
+    /// SHA-256 of the landmark model file.
     pub landmark_model: String,
 }
 
@@ -35,39 +23,29 @@ pub struct CalibrationFingerprint {
 pub struct CalibrationSample {
     pub face: FaceObservation,
     pub target: DesktopPoint,
-    /// Shown only to measure the fit: kept out of training while the error
-    /// is measured, so the reported error is what unseen points get.
     #[serde(default)]
     pub validation: bool,
 }
 
-/// What gets persisted. Invariant: every sample was captured under `fingerprint`.
+/// Invariant: every sample was captured under `fingerprint`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CalibrationSet {
     pub fingerprint: CalibrationFingerprint,
     pub samples: Vec<CalibrationSample>,
 }
 
-/// Result of classifying one face observation through the model.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum GazeEstimate {
     OnScreen { monitor: MonitorId, point: DesktopPoint, confidence: f32 },
-    /// Eyes open, gaze ray misses every monitor (keyboard, phone, second room).
     OffScreen,
-    /// Eyes closed this frame; no gaze. Blink vs. drowsy vs. reading-low is decided by duration in core.
     EyesClosed,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FitQuality {
-    /// Error on the validation targets (leave-one-target-out on runs that
-    /// have too few of them), degrees of visual angle, median over targets.
     pub median_error_deg: f32,
-    /// Same, 90th percentile. The far edge of the far monitor dominates this.
     pub p90_error_deg: f32,
-    /// Whether the error comes from validation targets.
     pub validated: bool,
-    /// Training targets dropped as outliers before the final fit.
     pub dropped_targets: u8,
 }
 
@@ -79,51 +57,30 @@ pub enum FitError {
     TooInaccurate(f32),
 }
 
-/// Fitted model. Holds no reference to the layout: the caller passes the same
-/// `ScreenLayout` it fit against; `Core` guarantees this by dropping the model
-/// whenever the layout changes (they live in one struct).
+/// Holds no reference to the layout: callers must pass the `ScreenLayout` it was fit against.
 pub struct GazeModel {
-    /// Feature standardisation (bias column untouched).
     mean: Features,
     std: Features,
-    /// Ridge weights: standardised features -> tangent of the gaze direction
-    /// in the head frame, (x / -z, y / -z).
     weights: [Features; 2],
-    /// Per-monitor 2x3 affine on monitor-centred kilopixels, fitted on the
-    /// residuals after the ray cast. Absorbs camera offset and monitor angle.
     residual: Vec<(MonitorId, [[f64; 3]; 2])>,
-    /// Per-monitor leave-one-target-out median error in px: the window probe's vote radius.
     radius_px: Vec<(MonitorId, u16)>,
     pub quality: FitQuality,
-    /// Training targets the outlier pass removed, for diagnostics.
     dropped_at: Vec<DesktopPoint>,
 }
 
-/// A ray that lands this far outside every monitor is off-screen.
 const SLACK_PX: i32 = 80;
 const MIN_SAMPLES_PER_TARGET: usize = 6;
 const MIN_TARGETS: usize = 6;
-/// Above this the fit is garbage (wrong person, face lost, targets ignored).
-/// Below it a poor fit is still kept: its per-monitor radius widens the
-/// window vote, and coarse attribution beats none.
 const MAX_MEDIAN_ERROR_DEG: f32 = 12.0;
-/// Fits worse than this are kept but flagged to the user.
 pub const LOW_ACCURACY_DEG: f32 = 6.0;
 const LAMBDAS: [f64; 4] = [1e-3, 1e-2, 1e-1, 1.0];
-/// Fewer usable validation targets than this and the error falls back to
-/// leave-one-target-out over the training targets.
 const MIN_VALIDATION_TARGETS: usize = 3;
-/// A training target whose in-sample error exceeds this multiple of the
-/// median target's (and `OUTLIER_MIN_DEG`) is a target the user did not
-/// look at in time; it is dropped and the fit redone.
 const OUTLIER_RATIO: f32 = 2.5;
 const OUTLIER_MIN_DEG: f32 = 3.0;
 const MAX_DROPPED_TARGETS: usize = 2;
-/// Pull of the residual affine toward identity, per sample.
 const AFFINE_PRIOR: f64 = 0.05;
 
 impl GazeModel {
-    /// Fit from samples. Pure and fast (hundreds of samples, `features::N` features).
     pub fn fit(set: &CalibrationSet, layout: &ScreenLayout) -> Result<GazeModel, FitError> {
         let prepared = prepare(set, layout);
         let targets = group_targets(&prepared);
@@ -159,9 +116,6 @@ impl GazeModel {
         };
         let train: Vec<usize> = train_targets.iter().flat_map(|t| t.iter().copied()).collect();
 
-        // Choose λ by leave-one-target-out error; samples of one target are
-        // correlated, so leave-one-sample-out would make every λ look perfect.
-        // (lambda, per-target LOTO errors, median error)
         type Candidate = (f64, Vec<(MonitorId, f32)>, f64);
         let mut best: Option<Candidate> = None;
         for lambda in LAMBDAS {
@@ -187,7 +141,6 @@ impl GazeModel {
         } else {
             loto_errors.clone()
         };
-        // Once measured, the validation samples also train the final model.
         let all: Vec<usize> = train.iter().copied().chain(validation.iter().flat_map(|t| t.iter().copied())).collect();
         let mut model = fit_once(&prepared, &all, lambda, layout).ok_or_else(too_few)?;
 
@@ -202,8 +155,6 @@ impl GazeModel {
         if quality.median_error_deg > MAX_MEDIAN_ERROR_DEG {
             return Err(FitError::TooInaccurate(quality.median_error_deg));
         }
-        // Validation targets sit inside the grid, where the fit interpolates;
-        // leave-one-out includes the edges. The radius takes the worse of the two.
         let per_monitor = |errs: &[(MonitorId, f32)], m: MonitorId| median(errs.iter().filter(|e| e.0 == m).map(|e| e.1).collect());
         model.radius_px = layout
             .monitor_ids()
@@ -217,7 +168,7 @@ impl GazeModel {
         Ok(model)
     }
 
-    /// Calibrated error on `monitor`, in px (the worst monitor's when unknown).
+    /// Calibrated error on `monitor` in px; the worst monitor's when `monitor` is unknown.
     pub fn radius_px(&self, monitor: MonitorId) -> u16 {
         self.radius_px
             .iter()
@@ -226,12 +177,10 @@ impl GazeModel {
             .unwrap_or_else(|| self.radius_px.iter().map(|r| r.1).max().unwrap_or(150))
     }
 
-    /// Per-monitor calibrated error in px, for display.
     pub fn radii(&self) -> &[(MonitorId, u16)] {
         &self.radius_px
     }
 
-    /// Hot path, once per processed frame. Allocation-free.
     pub fn estimate(&self, face: &FaceObservation, layout: &ScreenLayout) -> GazeEstimate {
         if face.eyes_closed() {
             return GazeEstimate::EyesClosed;
@@ -252,7 +201,6 @@ impl GazeModel {
         (dot(&self.weights[0]), dot(&self.weights[1]))
     }
 
-    /// Head-frame tangents -> camera ray -> monitor plane, before the residual.
     fn cast(&self, face: &FaceObservation, layout: &ScreenLayout) -> Option<(MonitorId, DesktopPoint)> {
         let (a, b) = self.tangents(&features::features(face));
         let d = face.head.to_camera([a as f32, b as f32, -1.0]);
@@ -275,15 +223,12 @@ impl GazeModel {
         [(a[0][0] * u + a[0][1] * v + a[0][2]) * 1000.0 + cx, (a[1][0] * u + a[1][1] * v + a[1][2]) * 1000.0 + cy]
     }
 
-    /// Ray hit on the target's own monitor plane, before the residual, unclamped.
     fn plane_px(&self, s: &Prepared, layout: &ScreenLayout) -> Option<[f64; 2]> {
         let (a, b) = self.tangents(&s.x);
         let d = s.face.head.to_camera([a as f32, b as f32, -1.0]);
         layout.plane_px(s.face.head.eye_mid_mm, d, s.monitor)
     }
 
-    /// Unclamped distance to the target; a ray that never meets the plane
-    /// counts as a miss far beyond any acceptable error.
     fn error_px(&self, s: &Prepared, layout: &ScreenLayout) -> f32 {
         const MISS_PX: f32 = 10_000.0;
         let Some(rect) = layout.rects().into_iter().find(|r| r.0 == s.monitor).map(|r| r.1) else { return MISS_PX };
@@ -293,7 +238,6 @@ impl GazeModel {
     }
 }
 
-/// One calibration sample with its derived quantities.
 struct Prepared {
     face: FaceObservation,
     target: DesktopPoint,
@@ -301,7 +245,6 @@ struct Prepared {
     monitor: MonitorId,
     eye: [f32; 3],
     x: Features,
-    /// Head-frame tangents of the direction from the eye to the target.
     y: [f64; 2],
 }
 
@@ -322,7 +265,6 @@ fn prepare(set: &CalibrationSet, layout: &ScreenLayout) -> Vec<Prepared> {
         .collect()
 }
 
-/// Sample indices grouped by target point, in first-seen order.
 fn group_targets(p: &[Prepared]) -> Vec<Vec<usize>> {
     let mut groups: Vec<(DesktopPoint, Vec<usize>)> = Vec::new();
     for (i, s) in p.iter().enumerate() {
@@ -378,7 +320,6 @@ fn fit_once(p: &[Prepared], train: &[usize], lambda: f64, layout: &ScreenLayout)
         quality: FitQuality { median_error_deg: 0.0, p90_error_deg: 0.0, validated: false, dropped_targets: 0 },
     };
 
-    // Residual affine per monitor, shrunk toward identity.
     let rects = layout.rects();
     for (m, rect) in rects {
         let (cx, cy) = (rect[0] as f64 + rect[2] as f64 / 2.0, rect[1] as f64 + rect[3] as f64 / 2.0);
@@ -422,14 +363,10 @@ pub(crate) mod tests {
     use crate::gaze::geometry::tests::two_monitors;
     use crate::gaze::observation::{EyeObservation, HeadPose, Px2};
 
-    /// A face at `eye` (camera mm) looking at desktop point `target`, with
-    /// the iris displaced in proportion to the head-frame gaze tangents.
     pub(crate) fn synthetic_face(layout: &ScreenLayout, eye: [f32; 3], target: DesktopPoint, noise: f32, seed: u32) -> FaceObservation {
         synthetic_face_turned(layout, eye, 0.0, target, noise, seed)
     }
 
-    /// As `synthetic_face`, with the head turned `yaw_deg` about the camera's y axis;
-    /// the iris offset follows the gaze direction in the *head* frame.
     pub(crate) fn synthetic_face_turned(layout: &ScreenLayout, eye: [f32; 3], yaw_deg: f32, target: DesktopPoint, noise: f32, seed: u32) -> FaceObservation {
         let (sy, cy) = yaw_deg.to_radians().sin_cos();
         let rotation = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];

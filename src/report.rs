@@ -1,12 +1,3 @@
-//! `gazedot report`: a plain-text day summary from the database.
-//!
-//!   2026-12-18                     attending 5h12m · present 0h41m · off-screen 1h03m · away 2h20m · paused 0h15m
-//!   code.exe          2h48m  (214 spans)
-//!   firefox.exe       1h31m  (388 spans)
-//!   ...
-//!   top windows:
-//!   firefox.exe  "Pull request #42 - GitHub"    0h22m
-
 use crate::policy::WallMs;
 use crate::store::Store;
 
@@ -33,8 +24,7 @@ pub fn hm(ms: i64) -> String {
     format!("{}h{:02}m", m / 60, m % 60)
 }
 
-/// Local-midnight bounds of `day` (`YYYY-MM-DD`, default today) as UTC epoch ms,
-/// through the OS time zone rules (DST-correct for that date).
+/// Local-midnight bounds of `day` (`YYYY-MM-DD`, default today) as UTC epoch ms.
 pub fn local_day(day: Option<&str>) -> anyhow::Result<(WallMs, WallMs, String)> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::SystemInformation::GetLocalTime;

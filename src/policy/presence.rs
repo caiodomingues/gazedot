@@ -1,35 +1,3 @@
-//! Per-frame gaze -> "what is the user doing right now", with time.
-//!
-//! Owns: the One Euro dot filter, the I-DT (dispersion) fixation detector, blink and
-//! face-loss timers. Emits two things to `Core`: a probe request when a
-//! fixation needs a window identity, and non-window activities
-//! (`Present`, `OffScreen`, `Away`) with the moment they really began.
-//!
-//! Classification table (rows checked top to bottom):
-//!
-//! | frame                         | duration so far                 | result                         |
-//! |-------------------------------|---------------------------------|--------------------------------|
-//! | Face, EyesClosed              | < 400 ms                        | blink: hold previous, no output |
-//! | Face, EyesClosed              | >= 400 ms                       | OffScreen (eyes shut / looking down at keyboard) |
-//! | Face, OffScreen               | any                             | OffScreen candidate            |
-//! | Face, OnScreen, no fixation   | < 1 s                           | hold previous (no probe)       |
-//! | Face, OnScreen, no fixation   | >= 1 s                          | Probe(median of last 1 s)      |
-//! | Face, OnScreen, fixation      | new fixation or 2 s since probe | Probe(fixation centroid)       |
-//! | Face, no model (uncalibrated) | any                             | Present                        |
-//! | NoFace                        | < away_after                    | hold previous                  |
-//! | NoFace, input within grace    | >= away_after                   | Present                        |
-//! | NoFace, idle                  | >= away_after                   | Away, since = first NoFace frame |
-//!
-//! Fixation = I-DT over a *time* window, not I-VT over frame pairs: points
-//! within 2.0 deg dispersion spanning >= 150 ms. Velocity thresholds are
-//! exceeded by landmark jitter alone (1-2 deg/frame is 20-40 deg/s at 20 fps)
-//! and mean different things at 5 vs 20 fps; a time window does not. If
-//! jitter prevents any fixation for 1 s, the median fallback still probes, so
-//! attribution degrades to coarser, never to nothing.
-//!
-//! Input idleness never *creates* Away while a face is visible: reading and
-//! watching video are idle-input, face-present, attending.
-
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -38,22 +6,16 @@ use crate::gaze::{DesktopPoint, GazeEstimate, GazeModel, MonitorId, Observation,
 use super::usage::Activity;
 use super::{Mono, Now};
 
-/// Coarse phase for `pacing`; deliberately smaller than the classification table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
-    /// A face was seen in the last frame.
     Tracking,
-    /// Face lost less than `away_after` ago (or input still active): sample faster to reacquire.
     Reacquiring,
-    /// Face lost for at least `away_after` with idle input.
     Away,
 }
 
 #[derive(Default)]
 pub(super) struct Step {
-    /// Where to look up the window, and the monitor it is on (for the probe radius).
     pub probe: Option<(DesktopPoint, MonitorId)>,
-    /// A non-window activity and when it began (backdated, e.g. Away starts at the first face-less frame).
     pub activity: Option<(Activity, Mono)>,
 }
 
@@ -73,7 +35,6 @@ const RECENT_WINDOW: Duration = Duration::from_secs(1);
 struct Fixation {
     started: Mono,
     monitor: MonitorId,
-    /// Running centroid of the raw (unfiltered) points in this fixation.
     sum: [f64; 2],
     count: u32,
     last_probe: Option<Mono>,
@@ -88,11 +49,9 @@ impl Fixation {
 pub(super) struct Presence {
     dot_filter: OneEuro2,
     dot: Option<(DesktopPoint, f32)>,
-    /// Last 1 s of on-screen points, for the no-fixation median fallback.
     recent: VecDeque<(DesktopPoint, MonitorId, Mono)>,
     fixation: Option<Fixation>,
     last_probe: Option<Mono>,
-    /// What the last probe stands for: the fixation start, or the start of the median window.
     probe_began: Option<Mono>,
     eyes_closed_since: Option<Mono>,
     no_face_since: Option<Mono>,
@@ -114,8 +73,6 @@ impl Presence {
         }
     }
 
-    /// `model` is `None` when uncalibrated: presence still works (face / no
-    /// face), gaze does not.
     pub fn on_frame(
         &mut self,
         now: Now,
@@ -228,12 +185,10 @@ impl Presence {
         Step::activity(Activity::Away, since.max(last_input))
     }
 
-    /// Timeouts that must fire without frames (sparse processing while away, none while asleep).
     pub fn on_time(&mut self, now: Now, away_after: Duration, input_grace: Duration) -> Step {
         self.face_lost_step(now, away_after, input_grace)
     }
 
-    /// Start of what the last probe stands for (fixation start or fallback window start).
     pub fn probe_began(&self) -> Option<Mono> {
         self.probe_began
     }
@@ -246,12 +201,10 @@ impl Presence {
         self.phase
     }
 
-    /// Time since the first face-less frame; zero while a face is tracked.
     pub fn away_for(&self, now: Mono) -> Duration {
         self.no_face_since.map_or(Duration::ZERO, |s| now.since(s))
     }
 
-    /// When `on_time` would next change something (away transition), if ever.
     pub fn next_timeout(&self, away_after: Duration) -> Option<Mono> {
         match self.phase {
             Phase::Away => None,
@@ -259,7 +212,6 @@ impl Presence {
         }
     }
 
-    /// After environment change or calibration: pixel-space state is meaningless.
     pub fn reset(&mut self) {
         self.lose_gaze();
         self.eyes_closed_since = None;
@@ -267,7 +219,6 @@ impl Presence {
         self.probe_began = None;
     }
 
-    /// After a pause: face timers from before it are meaningless too.
     pub fn restart(&mut self) {
         self.reset();
         self.no_face_since = None;

@@ -1,14 +1,3 @@
-//! One calibration run: walk the targets, collect raw observations while the
-//! user fixates each, hand the samples back. Fitting is `gaze::GazeModel::fit`;
-//! persisting is `Effect::Persist(SaveCalibration)` emitted by `Core`.
-//!
-//! Timing per target: 700 ms settle (target shrinks in, saccade lands, no
-//! samples) + 900 ms collect at 30 fps (~27 frames); the first target on each
-//! monitor settles 1500 ms, because reaching it takes a head turn. 30 targets
-//! (4x3 training + 3 validation per monitor on this machine) ≈ 50 s. Advancing is time-driven, not
-//! frame-driven, so a dropped frame shortens a target's sample count rather
-//! than stalling the run.
-
 use std::time::Duration;
 
 use crate::gaze::{CalibrationSample, CalibrationTarget, Observation};
@@ -16,8 +5,6 @@ use crate::gaze::{CalibrationSample, CalibrationTarget, Observation};
 use super::{Mono, OverlayView};
 
 const SETTLE: Duration = Duration::from_millis(700);
-/// The first target of the run and of each monitor also waits for the user
-/// to find it and turn toward it.
 const FIRST_SETTLE: Duration = Duration::from_millis(1500);
 const COLLECT: Duration = Duration::from_millis(900);
 const TRIM_MAD: f32 = 2.5;
@@ -30,7 +17,6 @@ enum Phase {
 
 pub(super) enum Progress {
     Running,
-    /// All targets visited. Samples are already outlier-trimmed per target.
     Finished(Vec<CalibrationSample>),
 }
 
@@ -39,7 +25,6 @@ pub(super) struct CalibrationRun {
     index: usize,
     phase: Phase,
     samples: Vec<CalibrationSample>,
-    /// Start of the current target's samples in `samples`, for per-target trimming.
     target_first_sample: usize,
 }
 
@@ -54,9 +39,6 @@ impl CalibrationRun {
         }
     }
 
-    /// Accept the frame only while Collecting and only if it is a Face with
-    /// open eyes. NoFace frames are skipped, not counted as failures: the
-    /// target's sample count tells the fit whether the target is usable.
     pub fn on_frame(&mut self, _captured: Mono, obs: &Observation) {
         if let (Phase::Collecting { .. }, Observation::Face(face)) = (self.phase, obs) {
             if !face.eyes_closed() {
@@ -66,7 +48,6 @@ impl CalibrationRun {
         }
     }
 
-    /// Advance phases by time; returns Finished after the last target's collect window.
     pub fn on_time(&mut self, now: Mono) -> Progress {
         loop {
             match self.phase {
@@ -89,9 +70,6 @@ impl CalibrationRun {
         }
     }
 
-    /// Drop samples of the current target whose iris position lies beyond
-    /// 2.5 MAD of the target's median (late saccades, blinks the openness
-    /// threshold missed).
     fn trim_current_target(&mut self) {
         let first = self.target_first_sample;
         let feature = |s: &CalibrationSample| {
@@ -143,7 +121,6 @@ impl CalibrationRun {
         }
     }
 
-    /// (current target index, target count), for the dashboard.
     pub fn position(&self) -> (usize, usize) {
         (self.index, self.targets.len())
     }

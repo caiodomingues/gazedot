@@ -1,12 +1,3 @@
-//! The SQLite file. Owns the schema, the mapping between domain types and
-//! rows, and every SQL string. Nothing outside this module sees `rusqlite`.
-//!
-//! Write volume is tiny by design: one upsert when a span opens, one per
-//! checkpoint (30 s), one on close.
-//! WAL + synchronous=NORMAL: a process crash loses no commit; a power cut may
-//! lose commits since the last WAL checkpoint. Each upsert is its own implicit
-//! transaction, so `gazedot report` can read concurrently.
-
 use std::path::Path;
 
 use anyhow::Context;
@@ -19,10 +10,8 @@ pub struct Store {
     conn: Connection,
 }
 
-/// One line of `gazedot report`.
 #[derive(Debug, PartialEq)]
 pub struct UsageLine {
-    /// Executable file name (not path), or `exe  "title"` for windows.
     pub label: String,
     pub total_ms: i64,
     pub spans: u32,
@@ -30,7 +19,6 @@ pub struct UsageLine {
 
 #[derive(Debug)]
 pub struct DaySummary {
-    /// One entry per `ActivityKind::ALL`, in that order (zero when absent).
     pub by_activity: Vec<(ActivityKind, i64)>,
     pub top_apps: Vec<UsageLine>,
     pub top_windows: Vec<UsageLine>,
@@ -40,7 +28,6 @@ const SCHEMA_VERSION: i64 = 1;
 const KEEP_PER_FINGERPRINT: i64 = 5;
 
 impl Store {
-    /// Opens or creates; applies pragmas and the schema.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -87,13 +74,11 @@ impl Store {
         Ok(SessionId(self.conn.last_insert_rowid()))
     }
 
-    /// Best-effort; a missing `ended_ms` only means "did not exit cleanly".
     pub fn end_session(&mut self, id: SessionId, ended: WallMs) -> anyhow::Result<()> {
         self.conn.execute("UPDATE sessions SET ended_ms = ?2 WHERE id = ?1", params![id.0, ended.0])?;
         Ok(())
     }
 
-    /// The single write path for policy output. Every op is idempotent.
     pub fn apply(&mut self, op: &StoreOp) -> anyhow::Result<()> {
         match op {
             StoreOp::UpsertSpan(row) => {
@@ -129,8 +114,6 @@ impl Store {
         Ok(())
     }
 
-    /// The newest calibration for exactly this fingerprint. A row that no
-    /// longer deserializes is treated as absent: it must never block startup.
     pub fn calibration_for(&self, fp: &CalibrationFingerprint) -> anyhow::Result<Option<CalibrationSet>> {
         let key = serde_json::to_string(fp)?;
         let samples: Option<String> = self
@@ -150,7 +133,6 @@ impl Store {
         }))
     }
 
-    /// Spans crossing the day bounds are clipped to them in SQL.
     pub fn day_summary(&self, day_start: WallMs, day_end: WallMs, top: usize) -> anyhow::Result<DaySummary> {
         const CLIPPED: &str = "MAX(0, MIN(end_ms, ?2) - MAX(start_ms, ?1))";
         let mut by_activity: Vec<(ActivityKind, i64)> = ActivityKind::ALL.iter().map(|k| (*k, 0)).collect();
@@ -173,7 +155,6 @@ impl Store {
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
-        // File name from a Windows path: everything after the last backslash.
         const EXE_NAME: &str = "replace(exe, rtrim(exe, replace(exe, '\\', '')), '')";
         let top_apps = lines(format!(
             "SELECT {EXE_NAME} AS app, SUM({CLIPPED}) AS ms, COUNT(*) FROM spans
@@ -189,7 +170,6 @@ impl Store {
     }
 }
 
-/// Domain -> columns, in one place: (activity, exe, title).
 fn activity_columns(a: &Activity) -> (&'static str, Option<&str>, Option<&str>) {
     match a {
         Activity::Attending(w) => (a.kind().as_str(), Some(&w.exe), Some(&w.title)),

@@ -1,19 +1,3 @@
-//! The hidden control window and the message pump.
-//!
-//! The control window is a hidden *top-level* window (not message-only):
-//! message-only windows do not receive broadcasts such as WM_DISPLAYCHANGE
-//! and WM_POWERBROADCAST. It receives: WM_HOTKEY, UI wake-ups,
-//! WM_WTSSESSION_CHANGE, WM_POWERBROADCAST (suspend/resume and
-//! GUID_CONSOLE_DISPLAY_STATE), WM_DISPLAYCHANGE, WM_APP_FRAME,
-//! WM_QUERYENDSESSION / WM_ENDSESSION.
-//!
-//! Window procedures only translate messages into `INBOX`; the loop drains it.
-//! The two exceptions that must act before returning (`WM_ENDSESSION`,
-//! `PBT_APMSUSPEND`) go through `URGENT`, a hook the loop installs, and take
-//! `App` with `try_borrow_mut`: a sent message can arrive while `App` is
-//! borrowed (during any cross-process call inside `feed`). If the borrow is
-//! unavailable, the message is queued and the last checkpoint stands.
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
@@ -27,17 +11,14 @@ use windows::core::w;
 use super::ShellMsg;
 use crate::policy::PauseReason;
 
-pub(super) const WM_APP_FRAME: u32 = WM_APP + 1; // lparam = Box<camera::Delivery> raw pointer
-/// A `UiCommand` is waiting in the engine's channel.
+pub(super) const WM_APP_FRAME: u32 = WM_APP + 1;
 pub(super) const WM_APP_UI: u32 = WM_APP + 2;
-/// Posted by a second instance: show the dashboard of the running one.
 pub const WM_APP_SHOW: u32 = WM_APP + 3;
 pub const CONTROL_CLASS: windows::core::PCWSTR = w!("gazedot.control");
 
 const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 
-/// A message that must be handled before the window procedure returns.
 pub(super) enum Urgent {
     Suspend,
     EndSession,
@@ -47,7 +28,6 @@ type UrgentHandler = Box<dyn FnMut(&Urgent) -> bool>;
 
 thread_local! {
     static INBOX: RefCell<VecDeque<ShellMsg>> = const { RefCell::new(VecDeque::new()) };
-    /// Returns false when it could not handle the message now (then it is queued).
     static URGENT: RefCell<Option<UrgentHandler>> = const { RefCell::new(None) };
 }
 
@@ -69,6 +49,8 @@ impl ControlWindow {
                 ..Default::default()
             };
             RegisterClassExW(&class);
+            // Top-level, not message-only: message-only windows miss broadcasts such as
+            // WM_DISPLAYCHANGE and WM_POWERBROADCAST.
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("gazedot.control"),
@@ -106,13 +88,13 @@ impl ControlWindow {
 
 impl Drop for ControlWindow {
     fn drop(&mut self) {
+        // SAFETY: the window was created by this thread and is destroyed once.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-/// For code running inside `App` that must defer work to the next loop turn.
 pub(super) fn enqueue(msg: ShellMsg) {
     INBOX.with(|q| q.borrow_mut().push_back(msg));
 }
@@ -125,9 +107,6 @@ pub(super) fn set_urgent_handler(f: impl FnMut(&Urgent) -> bool + 'static) {
     URGENT.with(|u| *u.borrow_mut() = Some(Box::new(f)));
 }
 
-/// Sleeps in the kernel until a message arrives or `timeout_ms` passes, then
-/// dispatches everything pending (window procs push into the inbox).
-/// Returns false once WM_QUIT is seen.
 pub(super) fn pump(timeout_ms: u32) -> bool {
     // SAFETY: standard message loop on the thread that owns the windows.
     unsafe {
@@ -146,6 +125,8 @@ pub(super) fn pump(timeout_ms: u32) -> bool {
     true
 }
 
+// Windows delivers sent messages during any outgoing cross-process call, so this
+// can re-enter while the handler is running.
 fn urgent(u: Urgent) -> bool {
     URGENT.with(|h| match h.try_borrow_mut() {
         Ok(mut h) => h.as_mut().is_some_and(|f| f(&u)),

@@ -1,13 +1,3 @@
-//! The two ONNX Runtime sessions. Private to `vision`.
-//!
-//! Session options are budget-critical (each default below costs CPU or RAM
-//! all day if left on):
-//! - one intra-op and one inter-op thread, sequential execution: the models
-//!   are tiny, and a thread pool costs more in wake-ups than it saves.
-//! - spinning disabled: ORT's default spin-wait burns a core between calls.
-//! - CPU arena and memory pattern off: the arena grows to the high-water mark
-//!   and never shrinks; inputs are fixed-size anyway.
-
 use ort::ep::CPU;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -21,8 +11,7 @@ use super::roi::Roi;
 static DETECTOR_ONNX: &[u8] = include_bytes!("../../models/face_detector.onnx");
 static LANDMARKER_ONNX: &[u8] = include_bytes!("../../models/face_landmarks_detector.onnx");
 
-/// MediaPipe face mesh indices the rest of the crate relies on. Image-left is
-/// the subject's right.
+/// MediaPipe face mesh indices. Image-left is the subject's right.
 pub(crate) mod lm {
     pub const RIGHT_EYE_OUTER: usize = 33;
     pub const RIGHT_EYE_INNER: usize = 133;
@@ -43,9 +32,7 @@ pub(crate) mod lm {
 
 pub(super) const N_LANDMARKS: usize = 478;
 
-/// BlazeFace short-range output after suppression: the best face only.
 pub(super) struct Detection {
-    /// Box centre and side in full-frame px.
     pub cx: f32,
     pub cy: f32,
     pub size: f32,
@@ -53,10 +40,8 @@ pub(super) struct Detection {
     pub left_eye: [f32; 2],
 }
 
-/// Landmarker output mapped back to full-frame px (z in the same px scale).
 pub(super) struct Landmarks {
     pub points: Box<[[f32; 3]; N_LANDMARKS]>,
-    /// Face presence probability.
     pub score: f32,
 }
 
@@ -67,6 +52,8 @@ pub(super) struct Nets {
     _env: ort::environment::Environment,
 }
 
+// ORT defaults that cost CPU or RAM all day: its spin-wait burns a core between
+// calls, and its CPU arena grows to the high-water mark and never shrinks.
 fn session(env: &ort::environment::Environment, bytes: &[u8]) -> ort::Result<Session> {
     Session::builder(env)?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
@@ -83,7 +70,6 @@ fn session(env: &ort::environment::Environment, bytes: &[u8]) -> ort::Result<Ses
 const DETECTION_MIN_SCORE: f32 = 0.5;
 
 impl Nets {
-    /// Also returns the landmarker's SHA-256 (hex), which identifies its landmark geometry.
     pub fn load() -> anyhow::Result<(Self, String)> {
         let env = ort::init().with_name("gazedot").build()?;
         let nets = Nets {
@@ -97,8 +83,6 @@ impl Nets {
         Ok((nets, sha))
     }
 
-    /// Whole frame letterboxed to 128x128; the highest-scoring face, with
-    /// overlapping candidates averaged by score (MediaPipe's weighted NMS, best cluster only).
     pub fn detect(&mut self, scratch: &mut Scratch, frame: &Frame<'_>) -> anyhow::Result<Option<Detection>> {
         let warp = Warp::letterbox(frame.width(), frame.height(), DETECTOR_SIZE);
         preprocess::warp_into(frame, &warp, DETECTOR_SIZE, (-1.0, 1.0), &mut scratch.detector_input);
@@ -141,7 +125,6 @@ impl Nets {
             total += sc;
         }
         let v: Vec<f32> = acc.iter().map(|a| a / total).collect();
-        // Tensor px -> frame px through the letterbox.
         let to_frame = |x: f32, y: f32| warp.apply(x * size, y * size);
         let (cx, cy) = to_frame(v[0], v[1]);
         let side = v[2].max(v[3]) * size * warp.scale();
@@ -150,7 +133,6 @@ impl Nets {
         Ok(Some(Detection { cx, cy, size: side, right_eye: [rx, ry], left_eye: [lx, ly] }))
     }
 
-    /// Rotated ROI warped to the 256x256 landmarker input; outputs mapped back through the warp.
     pub fn landmarks(&mut self, scratch: &mut Scratch, frame: &Frame<'_>, roi: &Roi) -> anyhow::Result<Landmarks> {
         let warp = Warp::from_roi(roi, LANDMARKER_SIZE);
         preprocess::warp_into(frame, &warp, LANDMARKER_SIZE, (0.0, 1.0), &mut scratch.landmarker_input);
@@ -170,9 +152,7 @@ impl Nets {
     }
 }
 
-/// SSD anchor centres for BlazeFace short-range (128x128 input): 16x16 cells
-/// with 2 anchors at stride 8, then 8x8 cells with 6 anchors at stride 16.
-/// Fixed anchor size, so only centres matter.
+/// BlazeFace short-range anchors. Its anchor size is fixed, so only centres matter.
 fn anchors() -> Vec<[f32; 2]> {
     let mut a = Vec::with_capacity(896);
     for (grid, per_cell) in [(16usize, 2usize), (8, 6)] {
@@ -187,7 +167,6 @@ fn anchors() -> Vec<[f32; 2]> {
     a
 }
 
-/// Intersection over union of two centre-size boxes.
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let (ax0, ax1, ay0, ay1) = (a[0] - a[2] / 2.0, a[0] + a[2] / 2.0, a[1] - a[3] / 2.0, a[1] + a[3] / 2.0);
     let (bx0, bx1, by0, by1) = (b[0] - b[2] / 2.0, b[0] + b[2] / 2.0, b[1] - b[3] / 2.0, b[1] + b[3] / 2.0);

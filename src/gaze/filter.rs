@@ -1,7 +1,3 @@
-//! One Euro filter (Casiez et al. 2012) on a 2D point. Used only for the dot:
-//! usage attribution reads fixation centroids, which are already averaged,
-//! so the filter's lag never reaches the log.
-
 use super::geometry::DesktopPoint;
 
 pub struct OneEuro2 {
@@ -17,8 +13,6 @@ struct State {
     t_ms: u64,
 }
 
-/// A longer gap resets the filter: the dot jumps instead of sliding across
-/// the screen after a blink or a pause.
 const RESET_GAP_MS: u64 = 500;
 
 impl OneEuro2 {
@@ -26,10 +20,6 @@ impl OneEuro2 {
         Self { min_cutoff_hz, beta, d_cutoff_hz, state: None }
     }
 
-    /// Tuned for webcam gaze at 10-30 Hz. Speed is in px/s, and per-frame
-    /// landmark noise alone moves the raw point 30-80 px, i.e. over 1000 px/s
-    /// at 30 fps: beta must stay small enough that noise does not open the
-    /// cutoff, while a saccade (tens of thousands of px/s) still does.
     pub fn for_gaze() -> Self {
         Self::new(0.2, 0.0003, 1.0)
     }
@@ -80,7 +70,6 @@ mod tests {
         assert_eq!(p, DesktopPoint { x: 900, y: 500 });
     }
 
-    /// Roughly gaussian noise with the given sd, deterministic.
     fn noise(seed: &mut u32, sd: f32) -> f32 {
         let mut acc = 0.0;
         for _ in 0..12 {

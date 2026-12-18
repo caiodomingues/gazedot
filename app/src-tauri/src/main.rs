@@ -1,10 +1,3 @@
-//! gazedot: the tracker process. Tauri owns the main thread (tray, dashboard
-//! window, app lifecycle); the tracking engine runs on its own thread
-//! (`gazedot::shell::spawn`) and never waits on the UI.
-//!
-//! The dashboard window exists only while it is open: closing it destroys the
-//! webview, and the process stays in the tray.
-
 #![windows_subsystem = "windows"]
 
 use std::sync::{Arc, Mutex};
@@ -23,7 +16,6 @@ const DASHBOARD: &str = "dashboard";
 struct AppState {
     engine: Mutex<Option<EngineHandle>>,
     database: std::path::PathBuf,
-    /// Set by the engine thread when it stops on its own (Quit, end of session, fatal error).
     exit_allowed: std::sync::atomic::AtomicBool,
 }
 
@@ -81,7 +73,6 @@ fn status(state: tauri::State<'_, AppState>) -> EngineStatus {
     }
 }
 
-/// Latest preview frame (see `shell::encode_preview` for the layout), or empty.
 #[tauri::command]
 fn preview(state: tauri::State<'_, AppState>) -> tauri::ipc::Response {
     let bytes = state
@@ -128,7 +119,6 @@ struct Line {
     spans: u32,
 }
 
-/// Read-only connection per call: the engine is the only writer, and WAL lets this read alongside it.
 #[tauri::command]
 fn day_summary(day: Option<String>, state: tauri::State<'_, AppState>) -> Result<DayView, String> {
     let run = || -> anyhow::Result<DayView> {
@@ -147,7 +137,6 @@ fn day_summary(day: Option<String>, state: tauri::State<'_, AppState>) -> Result
 }
 
 fn init_logging(paths: &Paths) {
-    // One file per run, truncated at start: the log diagnoses the current run, not history.
     if let Some(dir) = paths.log_file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -187,8 +176,6 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
-    // A second launch shows the running instance's dashboard instead of
-    // starting another tracker: two would fight over the camera and the database.
     let Ok(_instance) = shell::SingleInstance::acquire("Local\\gazedot") else {
         shell::signal_running_instance();
         return;
@@ -228,7 +215,7 @@ fn main() {
         }
     };
     app.run(|app, event| match event {
-        // Closing the dashboard must not end the tracker; only the engine stopping does.
+        // Tauri requests exit when the last window closes; only the engine stopping may end the process.
         RunEvent::ExitRequested { api, .. } => {
             if !app.state::<AppState>().exit_allowed.load(std::sync::atomic::Ordering::SeqCst) {
                 api.prevent_exit();
@@ -236,7 +223,6 @@ fn main() {
         }
         RunEvent::Exit => {
             if let Some(mut e) = app.state::<AppState>().engine.lock().expect("engine lock").take() {
-                // No-op when the engine already stopped; otherwise it closes its open span first.
                 e.send(UiCommand::User(UserAction::Quit));
                 e.join();
             }
