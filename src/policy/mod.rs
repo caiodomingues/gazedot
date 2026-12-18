@@ -174,12 +174,18 @@ pub struct Desired {
     pub escape_cancels: bool,
 }
 
+/// Gaze lens radius bounds, physical px: below the minimum it reads as a
+/// precise dot it is not; above the maximum it covers too much to be useful.
+pub const LENS_RADIUS_PX: (u16, u16) = (60, 300);
+
 /// What the single overlay window shows. One window, three looks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayView {
     Hidden,
-    /// Filtered gaze point; `alpha` scales with confidence (dimmer on the far monitor).
-    Dot { at: DesktopPoint, alpha: f32 },
+    /// Filtered gaze point drawn as a soft lens whose radius is the calibrated
+    /// error on that monitor, so its size says how far to trust it; `alpha`
+    /// scales with confidence.
+    Dot { at: DesktopPoint, radius_px: u16, alpha: f32 },
     /// Calibration target; `progress` 0..1 drives the shrinking ring.
     Target { at: DesktopPoint, progress: f32 },
 }
@@ -379,6 +385,15 @@ impl Core {
         }
     }
 
+    fn dot_radius(&self, at: DesktopPoint) -> u16 {
+        let Some(env) = &self.env else { return LENS_RADIUS_PX.0 };
+        let radius = match (&env.calibration, env.layout.monitor_of(at)) {
+            (Some((_, model)), Some(m)) => model.radius_px(m),
+            _ => LENS_RADIUS_PX.0,
+        };
+        radius.clamp(LENS_RADIUS_PX.0, LENS_RADIUS_PX.1)
+    }
+
     /// Pure function of current fields (time-dependent parts use the `Now` of
     /// the last handled event); cheap enough to call after every event.
     pub fn desired(&self) -> Desired {
@@ -388,7 +403,7 @@ impl Core {
             Mode::Tracking if self.dot_visible && !self.paused.any() => self
                 .presence
                 .dot()
-                .map(|(at, conf)| OverlayView::Dot { at, alpha: 0.35 + 0.65 * conf })
+                .map(|(at, conf)| OverlayView::Dot { at, radius_px: self.dot_radius(at), alpha: 0.35 + 0.65 * conf })
                 .unwrap_or(OverlayView::Hidden),
             Mode::Tracking => OverlayView::Hidden,
         };

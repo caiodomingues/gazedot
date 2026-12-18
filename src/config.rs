@@ -81,11 +81,9 @@ impl Config {
             "two hotkeys use the same chord"
         );
 
-        let opacity = dot.opacity.unwrap_or(0.55);
+        let opacity = dot.opacity.unwrap_or(1.0);
         anyhow::ensure!((0.05..=1.0).contains(&opacity), "dot.opacity must be within 0.05..=1.0");
-        let diameter = dot.diameter_px.unwrap_or(18);
-        anyhow::ensure!((4..=128).contains(&diameter), "dot.diameter_px must be within 4..=128");
-        let overlay = OverlayStyle { dot_diameter_px: diameter, dot_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
+        let overlay = OverlayStyle { dot_rgb: parse_color(dot.color.as_deref().unwrap_or("#ff3b30"))?, dot_opacity: opacity };
 
         let fps = |v: Option<u32>, default: u32, key: &str| -> anyhow::Result<u32> {
             let f = v.unwrap_or(default);
@@ -177,9 +175,8 @@ struct RawHotkeys {
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawDot {
-    diameter_px: Option<u32>, // default 18 (at 100% scale; multiplied by monitor DPI scale)
     color: Option<String>,    // default "#ff3b30"
-    opacity: Option<f32>,     // default 0.55
+    opacity: Option<f32>, // default 1.0, scales the gaze lens
     visible_on_start: Option<bool>, // default false
 }
 

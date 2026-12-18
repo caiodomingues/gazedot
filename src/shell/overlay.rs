@@ -9,9 +9,9 @@
 //! keeps it out of screenshots and screen shares.
 //!
 //! Cost model: per frame, one `UpdateLayeredWindow` call with `hdcSrc = NULL`
-//! (position + constant alpha only, no pixels uploaded). Pixels are uploaded
-//! only when the sprite changes (dot <-> target, target progress, DPI of the
-//! monitor under the sprite).
+//! (position + constant alpha only, no pixels uploaded). Pixels are rendered
+//! and uploaded only when the sprite changes (lens radius step, target
+//! progress, DPI of the monitor under the sprite).
 
 use std::time::Instant;
 
@@ -28,20 +28,24 @@ use crate::policy::OverlayView;
 /// Validated from config.
 #[derive(Clone, Debug)]
 pub struct OverlayStyle {
-    pub dot_diameter_px: u32,
+    /// Calibration target centre.
     pub dot_rgb: [u8; 3],
+    /// Scales the gaze lens.
     pub dot_opacity: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpriteKey {
-    Dot { dpi: u32 },
+    /// Radius quantised to `LENS_STEP` px so a drifting radius rarely re-renders.
+    Lens { radius_step: u16, dpi: u32 },
     /// Progress quantised to 32 steps so the ring re-renders at most 32 times per target.
     Target { dpi: u32, progress_step: u8 },
 }
 
-/// Largest sprite edge at 200% scale; the DIB is allocated once at this size.
-const SURFACE: i32 = 128;
+/// Largest sprite edge: the widest lens plus its shadow. The DIB is
+/// allocated once at this size (~1.5 MB).
+const SURFACE: i32 = crate::policy::LENS_RADIUS_PX.1 as i32 * 2 + 24;
+const LENS_STEP: u16 = 10;
 const TARGET_RADIUS: f32 = 22.0;
 
 pub(super) struct Overlay {
@@ -132,17 +136,19 @@ impl Overlay {
                 self.shown = OverlayView::Hidden;
                 return;
             }
-            OverlayView::Dot { at, alpha } => (at, SpriteKey::Dot { dpi: dpi_at(at) }, alpha * self.style.dot_opacity),
+            OverlayView::Dot { at, radius_px, alpha } => {
+                (at, SpriteKey::Lens { radius_step: radius_px / LENS_STEP, dpi: dpi_at(at) }, alpha * self.style.dot_opacity)
+            }
             OverlayView::Target { at, progress } => {
                 (at, SpriteKey::Target { dpi: dpi_at(at), progress_step: (progress.clamp(0.0, 1.0) * 31.0) as u8 }, 1.0)
             }
         };
-        let size = match self.sprite {
-            Some((k, size)) if k == key => size,
+        let (size, fresh) = match self.sprite {
+            Some((k, size)) if k == key => (size, false),
             _ => {
                 let size = self.render(key);
                 self.sprite = Some((key, size));
-                size
+                (size, true)
             }
         };
         let blend = BLENDFUNCTION {
@@ -156,17 +162,9 @@ impl Overlay {
         let src = POINT { x: 0, y: 0 };
         // SAFETY: own window; the surface DC holds the sprite in its top-left `size` square.
         unsafe {
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&top_left),
-                Some(&sz),
-                Some(self.surface.dc),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
+            // Without a source DC the window keeps its last uploaded pixels.
+            let (sz, dc, src) = if fresh { (Some(&sz as *const SIZE), Some(self.surface.dc), Some(&src as *const POINT)) } else { (None, None, None) };
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&top_left), sz, dc, src, COLORREF(0), Some(&blend), ULW_ALPHA);
             if matches!(self.shown, OverlayView::Hidden) {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
@@ -181,49 +179,85 @@ impl Overlay {
 
     /// Draws the sprite into the surface; returns its edge in px.
     fn render(&mut self, key: SpriteKey) -> i32 {
-        let (dpi, f) = match key {
-            SpriteKey::Dot { dpi } => (dpi, None),
-            SpriteKey::Target { dpi, progress_step } => (dpi, Some(f32::from(progress_step) / 31.0)),
-        };
-        let scale = dpi as f32 / 96.0;
         // SAFETY: `bits` covers SURFACE*SURFACE u32s for the life of the DIB.
         let px = unsafe { std::slice::from_raw_parts_mut(self.surface.bits, (SURFACE * SURFACE) as usize) };
         px.fill(0);
-        let size = match f {
-            None => ((self.style.dot_diameter_px as f32 * scale).ceil() as i32 + 4).min(SURFACE),
-            Some(_) => ((TARGET_RADIUS * 2.0 * scale).ceil() as i32 + 6).min(SURFACE),
-        };
-        let c = size as f32 / 2.0;
-        let [r, g, b] = self.style.dot_rgb;
-        for y in 0..size {
-            for x in 0..size {
-                let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
-                let (rgb, a) = match f {
-                    None => ([r, g, b], coverage(self.style.dot_diameter_px as f32 * scale / 2.0 - d)),
-                    Some(progress) => {
-                        // A ring shrinking toward a fixed centre point: the eye
-                        // follows the ring in, and the centre stays the target.
-                        let ring_r = (TARGET_RADIUS - (TARGET_RADIUS - 6.0) * progress) * scale;
-                        let ring = coverage(1.5 * scale - (d - ring_r).abs());
-                        let centre = coverage(3.0 * scale - d);
-                        let halo = coverage(4.5 * scale - (d - ring_r).abs()) * 0.45;
-                        if centre > 0.0 {
-                            ([r, g, b], centre)
-                        } else if ring > 0.0 {
-                            ([255, 255, 255], ring)
-                        } else {
-                            ([0, 0, 0], halo)
-                        }
-                    }
-                };
-                if a > 0.0 {
-                    let p = |v: u8| (f32::from(v) * a) as u32;
-                    px[(y * SURFACE + x) as usize] = ((a * 255.0) as u32) << 24 | p(rgb[0]) << 16 | p(rgb[1]) << 8 | p(rgb[2]);
-                }
+        match key {
+            SpriteKey::Lens { radius_step, dpi } => lens(px, f32::from(radius_step * LENS_STEP), dpi as f32 / 96.0),
+            SpriteKey::Target { dpi, progress_step } => target(px, f32::from(progress_step) / 31.0, dpi as f32 / 96.0, self.style.dot_rgb),
+        }
+    }
+}
+
+/// Writes one premultiplied pixel.
+fn put(px: &mut [u32], x: i32, y: i32, rgb: [f32; 3], a: f32) {
+    let a = a.clamp(0.0, 1.0);
+    if a > 0.0 {
+        let p = |v: f32| (v * a).round().clamp(0.0, 255.0) as u32;
+        px[(y * SURFACE + x) as usize] = ((a * 255.0).round() as u32) << 24 | p(rgb[0]) << 16 | p(rgb[1]) << 8 | p(rgb[2]);
+    }
+}
+
+/// A frosted lens: a faint veil that thickens toward the edge, a thin bright
+/// rim with a highlight toward the top-left, and a soft shadow outside so it
+/// reads on light and dark backgrounds alike. The centre stays nearly clear
+/// so the text under it remains readable.
+fn lens(px: &mut [u32], radius: f32, scale: f32) -> i32 {
+    let shadow = 10.0 * scale;
+    let size = ((radius + shadow) * 2.0).ceil().min(SURFACE as f32) as i32;
+    let c = size as f32 / 2.0;
+    let rim = 1.4 * scale;
+    let feather = 2.5 * scale;
+    for y in 0..size {
+        for x in 0..size {
+            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+            let d = (dx * dx + dy * dy).sqrt();
+            let t = (d / radius).min(1.0);
+            let inside = ((radius - d) / feather).clamp(0.0, 1.0);
+            // Veil: 4% at the centre, rising to 20% at the edge.
+            let veil = (0.04 + 0.16 * t.powi(3)) * inside;
+            // Rim, brighter where it faces the top-left light.
+            let light = 0.5 + 0.5 * ((-dx - dy) / (d.max(1.0) * std::f32::consts::SQRT_2));
+            let rim_a = coverage(rim - (d - radius + rim).abs()) * (0.25 + 0.45 * light);
+            // Inner glow just inside the rim, like light caught in the glass edge.
+            let glow = (-((radius - d) / (6.0 * scale)).max(0.0)).exp() * 0.10 * inside;
+            let white = (veil + rim_a + glow).min(1.0);
+            if white > 0.0 && d <= radius + rim {
+                put(px, x, y, [255.0, 255.0, 255.0], white);
+            } else if d > radius {
+                // A dark hairline hugging the rim, then a soft falloff.
+                let hairline = coverage(1.2 * scale - (d - radius - rim - 0.8 * scale).abs()) * 0.30;
+                let fall = 1.0 - ((d - radius) / shadow).clamp(0.0, 1.0);
+                put(px, x, y, [0.0, 0.0, 0.0], hairline.max(0.22 * fall * fall));
             }
         }
-        size
     }
+    size
+}
+
+/// A ring shrinking toward a fixed centre point: the eye follows the ring
+/// in, and the centre stays the target.
+fn target(px: &mut [u32], progress: f32, scale: f32, rgb: [u8; 3]) -> i32 {
+    let size = ((TARGET_RADIUS * 2.0 * scale).ceil() as i32 + 6).min(SURFACE);
+    let c = size as f32 / 2.0;
+    let ring_r = (TARGET_RADIUS - (TARGET_RADIUS - 6.0) * progress) * scale;
+    let rgb = rgb.map(f32::from);
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+            let ring = coverage(1.5 * scale - (d - ring_r).abs());
+            let centre = coverage(3.0 * scale - d);
+            let halo = coverage(4.5 * scale - (d - ring_r).abs()) * 0.45;
+            if centre > 0.0 {
+                put(px, x, y, rgb, centre);
+            } else if ring > 0.0 {
+                put(px, x, y, [255.0; 3], ring);
+            } else {
+                put(px, x, y, [0.0; 3], halo);
+            }
+        }
+    }
+    size
 }
 
 impl Overlay {
