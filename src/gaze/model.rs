@@ -390,7 +390,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn calibration(layout: &ScreenLayout, eye: [f32; 3]) -> CalibrationSet {
+    pub(crate) fn calibration(layout: &ScreenLayout, eye: [f32; 3]) -> CalibrationSet {
         let mut samples = Vec::new();
         for (ti, target) in layout.calibration_targets().into_iter().enumerate() {
             for k in 0..20 {

@@ -30,22 +30,26 @@
 //! Input idleness never *creates* Away while a face is visible: reading and
 //! watching video are idle-input, face-present, attending.
 
-use crate::gaze::{DesktopPoint, GazeModel, MonitorId, Observation, OneEuro2, ScreenLayout};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use crate::gaze::{DesktopPoint, GazeEstimate, GazeModel, MonitorId, Observation, OneEuro2, ScreenLayout};
 
 use super::usage::Activity;
 use super::{Mono, Now};
 
 /// Coarse phase for `pacing`; deliberately smaller than the classification table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     /// A face was seen in the last frame.
     Tracking,
-    /// Face lost less than `away_after` ago: sample faster to reacquire.
+    /// Face lost less than `away_after` ago (or input still active): sample faster to reacquire.
     Reacquiring,
-    /// Face lost for at least `away_after`.
+    /// Face lost for at least `away_after` with idle input.
     Away,
 }
 
+#[derive(Default)]
 pub(super) struct Step {
     /// Where to look up the window, and the monitor it is on (for the probe radius).
     pub probe: Option<(DesktopPoint, MonitorId)>,
@@ -53,24 +57,43 @@ pub(super) struct Step {
     pub activity: Option<(Activity, Mono)>,
 }
 
-/// Last 1 s of on-screen points, for the no-fixation median fallback.
-struct Recent {
-    points: std::collections::VecDeque<(DesktopPoint, Mono)>,
+impl Step {
+    fn activity(a: Activity, since: Mono) -> Self {
+        Step { probe: None, activity: Some((a, since)) }
+    }
 }
+
+const BLINK_MAX: Duration = Duration::from_millis(400);
+const FIXATION_MIN: Duration = Duration::from_millis(150);
+const FIXATION_DISPERSION_DEG: f32 = 2.0;
+const FIXATION_REPROBE: Duration = Duration::from_secs(2);
+const FALLBACK_AFTER: Duration = Duration::from_secs(1);
+const RECENT_WINDOW: Duration = Duration::from_secs(1);
 
 struct Fixation {
     started: Mono,
+    monitor: MonitorId,
     /// Running centroid of the raw (unfiltered) points in this fixation.
     sum: [f64; 2],
     count: u32,
     last_probe: Option<Mono>,
 }
 
+impl Fixation {
+    fn centroid(&self) -> DesktopPoint {
+        DesktopPoint { x: (self.sum[0] / f64::from(self.count)) as i32, y: (self.sum[1] / f64::from(self.count)) as i32 }
+    }
+}
+
 pub(super) struct Presence {
     dot_filter: OneEuro2,
     dot: Option<(DesktopPoint, f32)>,
-    recent: Recent,
+    /// Last 1 s of on-screen points, for the no-fixation median fallback.
+    recent: VecDeque<(DesktopPoint, MonitorId, Mono)>,
     fixation: Option<Fixation>,
+    last_probe: Option<Mono>,
+    /// What the last probe stands for: the fixation start, or the start of the median window.
+    probe_began: Option<Mono>,
     eyes_closed_since: Option<Mono>,
     no_face_since: Option<Mono>,
     phase: Phase,
@@ -78,7 +101,17 @@ pub(super) struct Presence {
 
 impl Presence {
     pub fn new() -> Self {
-        todo!()
+        Presence {
+            dot_filter: OneEuro2::for_gaze(),
+            dot: None,
+            recent: VecDeque::with_capacity(32),
+            fixation: None,
+            last_probe: None,
+            probe_began: None,
+            eyes_closed_since: None,
+            no_face_since: None,
+            phase: Phase::Reacquiring,
+        }
     }
 
     /// `model` is `None` when uncalibrated: presence still works (face / no
@@ -89,40 +122,120 @@ impl Presence {
         captured: Mono,
         obs: &Observation,
         model: Option<(&GazeModel, &ScreenLayout)>,
-        away_after: std::time::Duration,
-        input_grace: std::time::Duration,
+        away_after: Duration,
+        input_grace: Duration,
     ) -> Step {
-        // TODO (I-DT on raw points; the 2.0 deg dispersion is converted to px with layout.px_per_degree(eye_z)):
-        //   match obs {
-        //     NoFace => { no_face_since.get_or_insert(captured); fixation = None; dot = None;
-        //                 return self.face_lost_step(now, away_after, input_grace) }
-        //     Face(f) => { no_face_since = None; phase = Tracking;
-        //       let Some((m, layout)) = model else { return activity(Present, captured) };
-        //       match m.estimate(f, layout) {
-        //         EyesClosed => { eyes_closed_since.get_or_insert(captured);
-        //                         if captured - since >= 400ms { fixation = None; activity(OffScreen, since) } else { hold } }
-        //         OffScreen  => { eyes_closed_since = None; fixation = None; dot = None; activity(OffScreen, captured) }
-        //         OnScreen { point, confidence, .. } => {
-        //           eyes_closed_since = None;
-        //           dot = Some((dot_filter.filter(point, captured.0), confidence));
-        //           push (point, captured) into a 1 s ring of recent points
-        //           if point within 2.0 deg of the fixation centroid { extend } else { start new candidate fixation at point }
-        //           if fixation spans >= 150 ms (first time) or last_probe older than 2 s => probe(centroid)
-        //           else if no fixation for >= 1 s and last_probe older than 1 s => probe(median of ring)
-        //         }
-        //       }
-        //     }
-        //   }
-        todo!()
+        let face = match obs {
+            Observation::NoFace => {
+                self.no_face_since.get_or_insert(captured);
+                self.lose_gaze();
+                self.eyes_closed_since = None;
+                return self.face_lost_step(now, away_after, input_grace);
+            }
+            Observation::Face(f) => f,
+        };
+        self.no_face_since = None;
+        self.phase = Phase::Tracking;
+        let Some((model, layout)) = model else { return Step::activity(Activity::Present, captured) };
+        match model.estimate(face, layout) {
+            GazeEstimate::EyesClosed => {
+                let since = *self.eyes_closed_since.get_or_insert(captured);
+                if captured.since(since) >= BLINK_MAX {
+                    self.lose_gaze();
+                    Step::activity(Activity::OffScreen, since)
+                } else {
+                    Step::default()
+                }
+            }
+            GazeEstimate::OffScreen => {
+                self.eyes_closed_since = None;
+                self.lose_gaze();
+                Step::activity(Activity::OffScreen, captured)
+            }
+            GazeEstimate::OnScreen { monitor, point, confidence } => {
+                self.eyes_closed_since = None;
+                self.dot = Some((self.dot_filter.filter(point, captured.0), confidence.clamp(0.0, 1.0)));
+                self.recent.push_back((point, monitor, captured));
+                while self.recent.front().is_some_and(|r| captured.since(r.2) > RECENT_WINDOW) {
+                    self.recent.pop_front();
+                }
+                let threshold = layout.px_per_degree(monitor, face.head.eye_mid_mm[2]) * FIXATION_DISPERSION_DEG;
+                self.extend_fixation(point, monitor, captured, threshold);
+                self.probe_decision(captured)
+            }
+        }
     }
 
-    /// Timeouts that must fire without frames (1 Hz processing while away, none while asleep).
-    pub fn on_time(&mut self, now: Now, away_after: std::time::Duration, input_grace: std::time::Duration) -> Step {
-        todo!()
+    fn extend_fixation(&mut self, p: DesktopPoint, monitor: MonitorId, at: Mono, threshold_px: f32) {
+        if let Some(f) = &mut self.fixation {
+            let c = f.centroid();
+            let d = (((p.x - c.x) as f32).powi(2) + ((p.y - c.y) as f32).powi(2)).sqrt();
+            if f.monitor == monitor && d <= threshold_px {
+                f.sum[0] += f64::from(p.x);
+                f.sum[1] += f64::from(p.y);
+                f.count += 1;
+                return;
+            }
+        }
+        self.fixation = Some(Fixation { started: at, monitor, sum: [f64::from(p.x), f64::from(p.y)], count: 1, last_probe: None });
     }
 
-    pub fn fixation_start(&self) -> Option<Mono> {
-        self.fixation.as_ref().map(|f| f.started)
+    fn probe_decision(&mut self, now: Mono) -> Step {
+        if let Some(f) = &mut self.fixation {
+            if now.since(f.started) >= FIXATION_MIN && f.last_probe.is_none_or(|t| now.since(t) >= FIXATION_REPROBE) {
+                f.last_probe = Some(now);
+                self.last_probe = Some(now);
+                self.probe_began = Some(f.started);
+                return Step { probe: Some((f.centroid(), f.monitor)), activity: None };
+            }
+            if f.last_probe.is_some() {
+                return Step::default();
+            }
+        }
+        let window_full = self.recent.front().is_some_and(|r| now.since(r.2) >= FALLBACK_AFTER - Duration::from_millis(100));
+        if window_full && self.last_probe.is_none_or(|t| now.since(t) >= FALLBACK_AFTER) {
+            let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = self.recent.iter().map(|r| (r.0.x, r.0.y)).unzip();
+            xs.sort_unstable();
+            ys.sort_unstable();
+            let median = DesktopPoint { x: xs[xs.len() / 2], y: ys[ys.len() / 2] };
+            let monitor = self.recent.back().map(|r| r.1).expect("window_full implies a point");
+            self.last_probe = Some(now);
+            self.probe_began = self.recent.front().map(|r| r.2);
+            return Step { probe: Some((median, monitor)), activity: None };
+        }
+        Step::default()
+    }
+
+    fn lose_gaze(&mut self) {
+        self.fixation = None;
+        self.dot = None;
+        self.dot_filter.reset();
+        self.recent.clear();
+    }
+
+    fn face_lost_step(&mut self, now: Now, away_after: Duration, input_grace: Duration) -> Step {
+        let Some(since) = self.no_face_since else { return Step::default() };
+        if now.mono.since(since) < away_after {
+            self.phase = Phase::Reacquiring;
+            return Step::default();
+        }
+        if now.input_idle < input_grace {
+            self.phase = Phase::Reacquiring;
+            return Step::activity(Activity::Present, since);
+        }
+        self.phase = Phase::Away;
+        let last_input = Mono(now.mono.0.saturating_sub(now.input_idle.as_millis() as u64));
+        Step::activity(Activity::Away, since.max(last_input))
+    }
+
+    /// Timeouts that must fire without frames (sparse processing while away, none while asleep).
+    pub fn on_time(&mut self, now: Now, away_after: Duration, input_grace: Duration) -> Step {
+        self.face_lost_step(now, away_after, input_grace)
+    }
+
+    /// Start of what the last probe stands for (fixation start or fallback window start).
+    pub fn probe_began(&self) -> Option<Mono> {
+        self.probe_began
     }
 
     pub fn dot(&self) -> Option<(DesktopPoint, f32)> {
@@ -134,17 +247,30 @@ impl Presence {
     }
 
     /// Time since the first face-less frame; zero while a face is tracked.
-    pub fn away_for(&self, now: Mono) -> std::time::Duration {
-        todo!()
+    pub fn away_for(&self, now: Mono) -> Duration {
+        self.no_face_since.map_or(Duration::ZERO, |s| now.since(s))
     }
 
     /// When `on_time` would next change something (away transition), if ever.
-    pub fn next_timeout(&self, away_after: std::time::Duration) -> Option<Mono> {
-        todo!()
+    pub fn next_timeout(&self, away_after: Duration) -> Option<Mono> {
+        match self.phase {
+            Phase::Away => None,
+            _ => self.no_face_since.map(|s| s.plus(away_after)),
+        }
     }
 
     /// After environment change or calibration: pixel-space state is meaningless.
     pub fn reset(&mut self) {
-        todo!()
+        self.lose_gaze();
+        self.eyes_closed_since = None;
+        self.last_probe = None;
+        self.probe_began = None;
+    }
+
+    /// After a pause: face timers from before it are meaningless too.
+    pub fn restart(&mut self) {
+        self.reset();
+        self.no_face_since = None;
+        self.phase = Phase::Reacquiring;
     }
 }

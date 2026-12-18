@@ -61,6 +61,8 @@ pub(super) struct Inputs<'a> {
     pub paused: PauseSet,
     pub calibrating: bool,
     pub dot_visible: bool,
+    /// The dashboard shows the live camera preview.
+    pub preview: bool,
     pub phase: Phase,
     /// How long the face has been gone, when `phase` is `Away`.
     pub away_for: Duration,
@@ -81,23 +83,28 @@ pub(super) fn camera_demand(i: &Inputs<'_>) -> CameraDemand {
     if i.calibrating {
         return stream(CALIBRATION_FPS, 1);
     }
-    match i.phase {
+    let demand = match i.phase {
         Phase::Tracking if i.dot_visible => stream(i.cfg.dot_fps, 1),
         Phase::Tracking => stream(i.cfg.log_fps, 1),
         Phase::Reacquiring => stream(i.cfg.reacquire_fps, 1),
         Phase::Away => stream(AWAY_FPS, AWAY_PROCESS_EVERY),
+    };
+    match demand {
+        CameraDemand::Stream { fps, process_every } if i.preview && (fps < PREVIEW_FPS || process_every > 1) => stream(PREVIEW_FPS, 1),
+        d => d,
     }
 }
 
 /// True while the camera is off only because nobody has been here for a long
 /// time; `Core` then schedules a 1 s Tick to notice the next input.
 pub(super) fn asleep(i: &Inputs<'_>) -> bool {
-    !i.calibrating && i.phase == Phase::Away && i.away_for >= i.cfg.sleep_after && i.input_idle >= i.cfg.sleep_after
+    !i.calibrating && !i.preview && i.phase == Phase::Away && i.away_for >= i.cfg.sleep_after && i.input_idle >= i.cfg.sleep_after
 }
 
 pub(super) const CAMERA_RETRY: Duration = Duration::from_secs(10);
 const CALIBRATION_FPS: u32 = 30;
 const AWAY_FPS: u32 = 5;
+const PREVIEW_FPS: u32 = 15;
 const AWAY_PROCESS_EVERY: u8 = 5;
 
 #[cfg(test)]
@@ -124,6 +131,7 @@ mod tests {
             paused: PauseSet::default(),
             calibrating: false,
             dot_visible: false,
+            preview: false,
             phase: Phase::Tracking,
             away_for: Duration::ZERO,
             input_idle: Duration::ZERO,

@@ -22,3 +22,9 @@ pub use filter::OneEuro2;
 pub use geometry::{CameraMount, DesktopPoint, DisplayInfo, MonitorId, ScreenLayout};
 pub use model::{CalibrationFingerprint, CalibrationSample, CalibrationSet, FitError, FitQuality, GazeEstimate, GazeModel};
 pub use observation::{EyeObservation, FaceObservation, HeadPose, Observation, Px2};
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::geometry::tests::two_monitors;
+    pub(crate) use super::model::tests::{calibration, synthetic_face};
+}

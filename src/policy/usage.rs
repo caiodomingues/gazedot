@@ -26,7 +26,7 @@ use std::time::Duration;
 use super::{Effect, Mono, Now, SessionId, StoreOp, WallMs};
 
 /// What the user was doing. Stored as `activity` + nullable window columns.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Activity {
     /// Gaze fixated on a top-level window.
     Attending(WindowIdentity),
@@ -223,6 +223,11 @@ impl SpanLog {
             self.emit(now.mono, out);
             self.last_checkpoint = now.mono;
         }
+    }
+
+    /// Activity of the open span.
+    pub fn current(&self) -> Option<&Activity> {
+        self.open.as_ref().map(|o| &o.activity)
     }
 
     pub fn next_checkpoint(&self, every: Duration) -> Mono {
