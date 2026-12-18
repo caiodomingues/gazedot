@@ -22,3 +22,5 @@ $Out = Join-Path $PSScriptRoot '..\models'
 foreach ($m in 'face_detector', 'face_landmarks_detector') {
     & $Py -m tf2onnx.convert --tflite (Join-Path $Work "x\$m.tflite") --output (Join-Path $Out "$m.onnx") --opset 17
 }
+# tf2onnx records the local .tflite path in doc_string.
+& $Py -c "import onnx, sys`nfor p in sys.argv[1:]:`n    m = onnx.load(p); m.ClearField('doc_string'); m.graph.ClearField('doc_string'); onnx.save(m, p)" (Join-Path $Out 'face_detector.onnx') (Join-Path $Out 'face_landmarks_detector.onnx')

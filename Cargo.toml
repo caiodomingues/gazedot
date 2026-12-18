@@ -3,7 +3,8 @@ name = "gazedot"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Webcam gaze dot overlay and gaze-based window usage log (Windows 11)"
+description = "Webcam eye tracking overlay and gaze-based window usage log for Windows 11"
+license = "MIT"
 publish = false
 
 [lib]
