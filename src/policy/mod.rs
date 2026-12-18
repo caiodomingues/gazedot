@@ -140,6 +140,9 @@ pub enum Effect {
     Probe { at: DesktopPoint, radius_px: u16 },
     Persist(StoreOp),
     Notify(Notice),
+    /// Every finished calibration run, accepted or not: the shell keeps the
+    /// raw samples of the last run outside the database, for diagnosis.
+    RecordCalibration(CalibrationSet),
     Quit,
 }
 
@@ -466,6 +469,7 @@ impl Core {
         self.presence.restart();
         let Some(env) = self.env.as_mut() else { return };
         let set = CalibrationSet { fingerprint: env.fingerprint.clone(), samples };
+        out.push(Effect::RecordCalibration(set.clone()));
         match GazeModel::fit(&set, &env.layout) {
             Ok(model) => {
                 out.push(Effect::Persist(StoreOp::SaveCalibration(set.clone())));

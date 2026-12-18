@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod diagnose;
+
 use super::features::{self, Features, N};
 use super::geometry::{DesktopPoint, MonitorId, ScreenLayout};
 use super::observation::FaceObservation;

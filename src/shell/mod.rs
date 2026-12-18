@@ -192,6 +192,11 @@ pub fn signal_running_instance() -> bool {
     }
 }
 
+/// The current monitor layout with the configured camera mount, as the engine builds it.
+pub fn screen_layout(mount: crate::gaze::CameraMount) -> ScreenLayout {
+    ScreenLayout::new(system::displays(), mount)
+}
+
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
@@ -272,6 +277,7 @@ struct App {
     shared: Arc<Shared>,
     sink: Arc<dyn UiSink>,
     hotkey_labels: Vec<(String, String)>,
+    calibration_dump: std::path::PathBuf,
     /// Kept apart from `notice` so later notices do not hide it.
     hotkey_notice: Option<String>,
     preview: bool,
@@ -334,6 +340,7 @@ impl App {
             shared,
             sink,
             hotkey_labels,
+            calibration_dump: paths.calibration_dump.clone(),
             hotkey_notice,
             preview: false,
             face: None,
@@ -374,6 +381,12 @@ impl App {
                     let text = notice_text(n);
                     self.sink.notice(&text);
                     self.notice = Some(text);
+                }
+                Effect::RecordCalibration(set) => {
+                    let written = serde_json::to_vec(set).map_err(anyhow::Error::from).and_then(|b| Ok(std::fs::write(&self.calibration_dump, b)?));
+                    if let Err(e) = written {
+                        tracing::warn!("writing {}: {e:#}", self.calibration_dump.display());
+                    }
                 }
                 Effect::Quit => self.quit = true,
             }

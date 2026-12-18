@@ -19,6 +19,7 @@ mod model;
 mod observation;
 
 pub use filter::OneEuro2;
+pub use model::diagnose::report as diagnose_calibration;
 pub use geometry::{CameraMount, DesktopPoint, DisplayInfo, MonitorId, ScreenLayout};
 pub use model::{CalibrationFingerprint, CalibrationSample, CalibrationSet, FitError, FitQuality, GazeEstimate, GazeModel};
 pub use observation::{EyeObservation, FaceObservation, HeadPose, Observation, Px2};
